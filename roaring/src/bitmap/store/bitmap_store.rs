@@ -397,6 +397,7 @@ impl BitmapStore {
     pub fn clear(&mut self) {
         self.bits.fill(0);
         self.len = 0;
+        self.h = 0;
     }
 
     /// Set N bits that are currently 1 bit from the lower bit to 0.
@@ -450,17 +451,19 @@ impl BitmapStore {
             return;
         }
         self.len -= clear_bits;
-        for word in self.bits.iter_mut().rev() {
+        for (key, word) in self.bits[0..=self.h].iter_mut().enumerate().rev() {
             let count = word.count_ones() as u64;
             if clear_bits < count {
                 for _ in 0..clear_bits {
                     *word &= !(1 << (63 - word.leading_zeros()));
                 }
+                self.h = key;
                 return;
             }
             *word = 0;
             clear_bits -= count;
             if clear_bits == 0 {
+                self.h = key.saturating_sub(1);
                 return;
             }
         }
@@ -1020,5 +1023,36 @@ mod tests {
             store.bits[1023],
             0b11111111111111111111111111111111111111111111111111111111111111
         );
+        assert_eq!(store.h, 1023);
+    }
+
+    #[test]
+    fn test_bitmap_remove_biggest_lowers_h() {
+        let mut store = BitmapStore::new();
+        store.insert_range(0..=15 * 64);
+        store.insert(78 * 64);
+
+        assert_eq!(store.h, 78);
+        store.remove_biggest(1);
+        assert!(store.h < 78);
+        assert_eq!(store.max(), Some(15 * 64));
+
+        store.remove_biggest(1);
+        assert_eq!(store.h, 14);
+        assert_eq!(store.max(), Some(15 * 64 - 1));
+
+        store.remove_biggest(10);
+        assert_eq!(store.max(), Some(14 * 64 + 53));
+        assert_eq!(store.len(), 950);
+    }
+
+    #[test]
+    fn test_bitmap_clear_resets_h() {
+        let mut store = BitmapStore::new();
+        store.insert(65535);
+        assert_eq!(store.h, 1023);
+        store.clear();
+        assert_eq!(store.h, 0);
+        assert_eq!(store.max(), None);
     }
 }
