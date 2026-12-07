@@ -424,6 +424,13 @@ impl TryFrom<Vec<u16>> for ArrayStore {
     type Error = Error;
 
     fn try_from(value: Vec<u16>) -> Result<Self, Self::Error> {
+        // Fast path: a branch-free check that the values are strictly increasing,
+        // which the compiler can vectorize. The loop below finds the first error.
+        let next = value.get(1..).unwrap_or_default();
+        if value.iter().zip(next).fold(true, |sorted, (prev, cur)| sorted & (prev < cur)) {
+            return Ok(ArrayStore { vec: value });
+        }
+
         let mut iter = value.iter().enumerate();
         if let Some((_, mut prev)) = iter.next() {
             for (i, cur) in iter {
