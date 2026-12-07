@@ -206,41 +206,49 @@ impl BitmapStore {
     }
 
     pub fn remove_range(&mut self, range: RangeInclusive<u16>) -> u64 {
+        // Values above the last bit of word `h` are all absent.
+        let top = (self.h * 64 + 63) as u16;
         let start = *range.start();
-        let end = *range.end();
+        if start > top {
+            return 0;
+        }
+        let end = (*range.end()).min(top);
 
         let (start_key, start_bit) = (key(start), bit(start));
         let (end_key, end_bit) = (key(end), bit(end));
 
-        if start_key == end_key {
+        let removed = if start_key == end_key {
             let mask = (u64::MAX << start_bit) & (u64::MAX >> (63 - end_bit));
             let removed = (self.bits[start_key] & mask).count_ones();
             self.bits[start_key] &= !mask;
-            let removed = u64::from(removed);
-            self.len -= removed;
-            return removed;
-        }
-
-        let mut removed = 0;
-        // start key bits
-        removed += (self.bits[start_key] & (u64::MAX << start_bit)).count_ones();
-        self.bits[start_key] &= !(u64::MAX << start_bit);
-        // counts bits in between
-        for word in &self.bits[start_key + 1..end_key] {
-            removed += word.count_ones();
-            // When popcnt is available zeroing in this loop is faster,
-            // but we opt to perform reasonably on most cpus by zeroing after.
-            // By doing that the compiler uses simd to count ones.
-        }
-        // do zeroing outside the loop
-        for word in &mut self.bits[start_key + 1..end_key] {
-            *word = 0;
-        }
-        // end key bits
-        removed += (self.bits[end_key] & (u64::MAX >> (63 - end_bit))).count_ones();
-        self.bits[end_key] &= !(u64::MAX >> (63 - end_bit));
+            removed
+        } else {
+            let mut removed = 0;
+            // start key bits
+            removed += (self.bits[start_key] & (u64::MAX << start_bit)).count_ones();
+            self.bits[start_key] &= !(u64::MAX << start_bit);
+            // counts bits in between
+            for word in &self.bits[start_key + 1..end_key] {
+                removed += word.count_ones();
+                // When popcnt is available zeroing in this loop is faster,
+                // but we opt to perform reasonably on most cpus by zeroing after.
+                // By doing that the compiler uses simd to count ones.
+            }
+            // do zeroing outside the loop
+            for word in &mut self.bits[start_key + 1..end_key] {
+                *word = 0;
+            }
+            // end key bits
+            removed += (self.bits[end_key] & (u64::MAX >> (63 - end_bit))).count_ones();
+            self.bits[end_key] &= !(u64::MAX >> (63 - end_bit));
+            removed
+        };
         let removed = u64::from(removed);
         self.len -= removed;
+        if end == top {
+            self.h =
+                if self.bits[start_key] == 0 { start_key.saturating_sub(1) } else { start_key };
+        }
         removed
     }
 
@@ -1150,5 +1158,31 @@ mod tests {
         assert_eq!(all.h, 1);
         assert_eq!(all.max(), Some(100));
         assert_eq!(all.len(), 101);
+    }
+
+    #[test]
+    fn test_bitmap_remove_range_lowers_h() {
+        let mut store = BitmapStore::new();
+        store.insert_range(0..=15 * 64 + 40);
+        store.insert(78 * 64);
+
+        assert_eq!(store.remove_range(79 * 64..=65535), 0);
+        assert_eq!(store.h, 78);
+
+        assert_eq!(store.remove_range(62 * 64 + 32..=65535), 1);
+        assert_eq!(store.h, 61);
+        assert_eq!(store.max(), Some(15 * 64 + 40));
+
+        assert_eq!(store.remove_range(15 * 64..=62 * 64 + 32), 41);
+        assert_eq!(store.h, 14);
+        assert_eq!(store.max(), Some(15 * 64 - 1));
+
+        assert_eq!(store.remove_range(14 * 64 + 4..=14 * 64 + 9), 6);
+        assert_eq!(store.h, 14);
+
+        assert_eq!(store.remove_range(14 * 64 + 54..=14 * 64 + 63), 10);
+        assert_eq!(store.h, 14);
+        assert_eq!(store.max(), Some(14 * 64 + 53));
+        assert_eq!(store.len(), 944);
     }
 }
