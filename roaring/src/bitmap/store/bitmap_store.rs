@@ -280,7 +280,8 @@ impl BitmapStore {
     }
 
     pub fn is_disjoint(&self, other: &BitmapStore) -> bool {
-        self.bits.iter().zip(other.bits.iter()).all(|(&i1, &i2)| (i1 & i2) == 0)
+        let h = self.h.min(other.h);
+        self.bits[..=h].iter().zip(other.bits[..=h].iter()).all(|(&i1, &i2)| (i1 & i2) == 0)
     }
 
     pub fn is_subset(&self, other: &Self) -> bool {
@@ -1088,5 +1089,19 @@ mod tests {
         assert_eq!(store.iter().next_back(), Some(u16::MAX));
         assert_eq!(store.iter().next_range_back(), Some(65_500..=u16::MAX));
         assert!(store.into_iter().rev().eq(expected.rev()));
+    }
+
+    #[test]
+    fn test_bitmap_is_disjoint_bounded_by_h() {
+        let mut low = BitmapStore::new();
+        low.insert_range(0..=100);
+        let mut high = BitmapStore::new();
+        high.insert_range(101..=65535);
+        assert!(low.is_disjoint(&high));
+        assert!(high.is_disjoint(&low));
+
+        high.insert(100);
+        assert!(!low.is_disjoint(&high));
+        assert!(!high.is_disjoint(&low));
     }
 }
