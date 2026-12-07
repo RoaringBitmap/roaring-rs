@@ -285,7 +285,8 @@ impl BitmapStore {
     }
 
     pub fn is_subset(&self, other: &Self) -> bool {
-        self.bits.iter().zip(other.bits.iter()).all(|(&i1, &i2)| (i1 & i2) == i1)
+        let h = self.h;
+        self.bits[..=h].iter().zip(other.bits[..=h].iter()).all(|(&i1, &i2)| (i1 & i2) == i1)
     }
 
     pub(crate) fn to_array_store(&self) -> ArrayStore {
@@ -1118,5 +1119,21 @@ mod tests {
         high.insert_range(90..=65535);
         assert_eq!(low.intersection_len_bitmap(&high), 11);
         assert_eq!(high.intersection_len_bitmap(&low), 11);
+    }
+
+    #[test]
+    fn test_bitmap_is_subset_bounded_by_h() {
+        let mut low = BitmapStore::new();
+        low.insert_range(0..=100);
+        let mut all = BitmapStore::new();
+        all.insert_range(0..=65535);
+        assert!(low.is_subset(&all));
+        assert!(!all.is_subset(&low));
+
+        let mut high = BitmapStore::new();
+        high.insert_range(0..=100);
+        high.insert(65535);
+        assert!(low.is_subset(&high));
+        assert!(!high.is_subset(&low));
     }
 }
