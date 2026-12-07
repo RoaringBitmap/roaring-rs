@@ -441,7 +441,8 @@ impl BitmapStore {
     /// Retains only the elements specified by the predicate.
     pub fn retain(&mut self, mut f: impl FnMut(u16) -> bool) {
         let mut new_len = 0u64;
-        for (key, word) in self.bits.iter_mut().enumerate() {
+        let mut new_h = 0;
+        for (key, word) in self.bits[..=self.h].iter_mut().enumerate() {
             let mut new_word = 0u64;
             let mut remaining = *word;
             while remaining != 0 {
@@ -455,8 +456,12 @@ impl BitmapStore {
                 remaining &= remaining - 1;
             }
             *word = new_word;
+            if new_word != 0 {
+                new_h = key;
+            }
         }
         self.len = new_len;
+        self.h = new_h;
     }
 
     /// Set N bits that are currently 1 bit from the lower bit to 0.
@@ -1184,5 +1189,20 @@ mod tests {
         assert_eq!(store.h, 14);
         assert_eq!(store.max(), Some(14 * 64 + 53));
         assert_eq!(store.len(), 944);
+    }
+
+    #[test]
+    fn test_bitmap_retain_lowers_h() {
+        let mut store = BitmapStore::new();
+        store.insert_range(0..=65535);
+
+        store.retain(|v| v % 2 == 0 && v <= 15 * 64 + 38);
+        assert_eq!(store.h, 15);
+        assert_eq!(store.max(), Some(15 * 64 + 38));
+        assert_eq!(store.len(), 500);
+
+        store.retain(|_| false);
+        assert_eq!(store.h, 0);
+        assert_eq!(store.max(), None);
     }
 }
