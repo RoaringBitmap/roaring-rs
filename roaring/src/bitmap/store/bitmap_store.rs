@@ -953,6 +953,8 @@ impl BitOrAssign<&ArrayStore> for BitmapStore {
 impl BitAndAssign<&Self> for BitmapStore {
     fn bitand_assign(&mut self, rhs: &Self) {
         op_bitmaps(self, rhs, BitAndAssign::bitand_assign);
+        // Result bits must be in both `self` and `rhs`, so take the smaller `h`.
+        self.h = self.h.min(rhs.h);
     }
 }
 
@@ -1135,5 +1137,18 @@ mod tests {
         high.insert(65535);
         assert!(low.is_subset(&high));
         assert!(!high.is_subset(&low));
+    }
+
+    #[test]
+    fn test_bitmap_bitand_lowers_h() {
+        let mut low = BitmapStore::new();
+        low.insert_range(0..=100);
+        let mut all = BitmapStore::new();
+        all.insert_range(0..=65535);
+
+        all &= &low;
+        assert_eq!(all.h, 1);
+        assert_eq!(all.max(), Some(100));
+        assert_eq!(all.len(), 101);
     }
 }
