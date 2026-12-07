@@ -349,7 +349,12 @@ impl BitmapStore {
     }
 
     pub fn intersection_len_bitmap(&self, other: &BitmapStore) -> u64 {
-        self.bits.iter().zip(other.bits.iter()).map(|(&a, &b)| (a & b).count_ones() as u64).sum()
+        let h = self.h.min(other.h);
+        self.bits[..=h]
+            .iter()
+            .zip(other.bits[..=h].iter())
+            .map(|(&a, &b)| u64::from((a & b).count_ones()))
+            .sum()
     }
 
     pub(crate) fn intersection_len_interval(&self, interval: &Interval) -> u64 {
@@ -1103,5 +1108,15 @@ mod tests {
         high.insert(100);
         assert!(!low.is_disjoint(&high));
         assert!(!high.is_disjoint(&low));
+    }
+
+    #[test]
+    fn test_bitmap_intersection_len_bounded_by_h() {
+        let mut low = BitmapStore::new();
+        low.insert_range(0..=100);
+        let mut high = BitmapStore::new();
+        high.insert_range(90..=65535);
+        assert_eq!(low.intersection_len_bitmap(&high), 11);
+        assert_eq!(high.intersection_len_bitmap(&low), 11);
     }
 }
