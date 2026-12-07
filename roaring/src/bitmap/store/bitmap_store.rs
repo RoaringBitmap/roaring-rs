@@ -383,11 +383,11 @@ impl BitmapStore {
     }
 
     pub fn iter(&self) -> BitmapIter<&[u64; BITMAP_LENGTH]> {
-        BitmapIter::new(&self.bits)
+        BitmapIter::new(&self.bits, self.h)
     }
 
     pub fn into_iter(self) -> BitmapIter<Box<[u64; BITMAP_LENGTH]>> {
-        BitmapIter::new(self.bits)
+        BitmapIter::new(self.bits, self.h)
     }
 
     pub fn as_array(&self) -> &[u64; BITMAP_LENGTH] {
@@ -531,12 +531,13 @@ pub struct BitmapIter<B: Borrow<[u64; BITMAP_LENGTH]>> {
 }
 
 impl<B: Borrow<[u64; BITMAP_LENGTH]>> BitmapIter<B> {
-    fn new(bits: B) -> BitmapIter<B> {
+    /// All words of `bits` after `h` must be zero.
+    fn new(bits: B, h: usize) -> BitmapIter<B> {
         BitmapIter {
             key: 0,
             value: bits.borrow()[0],
-            key_back: BITMAP_LENGTH as u16 - 1,
-            value_back: bits.borrow()[BITMAP_LENGTH - 1],
+            key_back: h as u16,
+            value_back: bits.borrow()[h],
             bits,
         }
     }
@@ -1054,5 +1055,38 @@ mod tests {
         store.clear();
         assert_eq!(store.h, 0);
         assert_eq!(store.max(), None);
+    }
+
+    #[test]
+    fn test_bitmap_iter_bounded_by_h() {
+        let mut store = BitmapStore::new();
+        store.insert_range(3..=10);
+        assert_eq!(store.h, 0);
+        assert_eq!(store.iter().len(), 8);
+        assert!(store.iter().eq(3..=10));
+        assert!(store.iter().rev().eq((3..=10).rev()));
+        assert_eq!(store.iter().next_range_back(), Some(3..=10));
+
+        // `remove` doesn't lower `h`, so it is left above the highest non-zero word.
+        store.insert_range(60..=200);
+        store.insert(78 * 64);
+        store.remove(78 * 64);
+        assert_eq!(store.h, 78);
+        let expected = (3..=10).chain(60..=200);
+        assert_eq!(store.iter().len(), expected.clone().count());
+        assert!(store.iter().eq(expected.clone()));
+        assert!(store.iter().rev().eq(expected.clone().rev()));
+        assert_eq!(store.iter().next_range_back(), Some(60..=200));
+        assert!(store.clone().into_iter().rev().eq(expected.rev()));
+
+        store.insert_range(65_500..=u16::MAX);
+        assert_eq!(store.h, 1023);
+        let expected = (3..=10).chain(60..=200).chain(65_500..=u16::MAX);
+        assert_eq!(store.iter().len(), expected.clone().count());
+        assert!(store.iter().eq(expected.clone()));
+        assert!(store.iter().rev().eq(expected.clone().rev()));
+        assert_eq!(store.iter().next_back(), Some(u16::MAX));
+        assert_eq!(store.iter().next_range_back(), Some(65_500..=u16::MAX));
+        assert!(store.into_iter().rev().eq(expected.rev()));
     }
 }
