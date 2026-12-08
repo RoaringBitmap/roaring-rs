@@ -206,41 +206,49 @@ impl BitmapStore {
     }
 
     pub fn remove_range(&mut self, range: RangeInclusive<u16>) -> u64 {
+        // Values above the last bit of word `h` are all absent.
+        let top = (self.h * 64 + 63) as u16;
         let start = *range.start();
-        let end = *range.end();
+        if start > top {
+            return 0;
+        }
+        let end = (*range.end()).min(top);
 
         let (start_key, start_bit) = (key(start), bit(start));
         let (end_key, end_bit) = (key(end), bit(end));
 
-        if start_key == end_key {
+        let removed = if start_key == end_key {
             let mask = (u64::MAX << start_bit) & (u64::MAX >> (63 - end_bit));
             let removed = (self.bits[start_key] & mask).count_ones();
             self.bits[start_key] &= !mask;
-            let removed = u64::from(removed);
-            self.len -= removed;
-            return removed;
-        }
-
-        let mut removed = 0;
-        // start key bits
-        removed += (self.bits[start_key] & (u64::MAX << start_bit)).count_ones();
-        self.bits[start_key] &= !(u64::MAX << start_bit);
-        // counts bits in between
-        for word in &self.bits[start_key + 1..end_key] {
-            removed += word.count_ones();
-            // When popcnt is available zeroing in this loop is faster,
-            // but we opt to perform reasonably on most cpus by zeroing after.
-            // By doing that the compiler uses simd to count ones.
-        }
-        // do zeroing outside the loop
-        for word in &mut self.bits[start_key + 1..end_key] {
-            *word = 0;
-        }
-        // end key bits
-        removed += (self.bits[end_key] & (u64::MAX >> (63 - end_bit))).count_ones();
-        self.bits[end_key] &= !(u64::MAX >> (63 - end_bit));
+            removed
+        } else {
+            let mut removed = 0;
+            // start key bits
+            removed += (self.bits[start_key] & (u64::MAX << start_bit)).count_ones();
+            self.bits[start_key] &= !(u64::MAX << start_bit);
+            // counts bits in between
+            for word in &self.bits[start_key + 1..end_key] {
+                removed += word.count_ones();
+                // When popcnt is available zeroing in this loop is faster,
+                // but we opt to perform reasonably on most cpus by zeroing after.
+                // By doing that the compiler uses simd to count ones.
+            }
+            // do zeroing outside the loop
+            for word in &mut self.bits[start_key + 1..end_key] {
+                *word = 0;
+            }
+            // end key bits
+            removed += (self.bits[end_key] & (u64::MAX >> (63 - end_bit))).count_ones();
+            self.bits[end_key] &= !(u64::MAX >> (63 - end_bit));
+            removed
+        };
         let removed = u64::from(removed);
         self.len -= removed;
+        if end == top {
+            self.h =
+                if self.bits[start_key] == 0 { start_key.saturating_sub(1) } else { start_key };
+        }
         removed
     }
 
@@ -280,11 +288,13 @@ impl BitmapStore {
     }
 
     pub fn is_disjoint(&self, other: &BitmapStore) -> bool {
-        self.bits.iter().zip(other.bits.iter()).all(|(&i1, &i2)| (i1 & i2) == 0)
+        let h = self.h.min(other.h);
+        self.bits[..=h].iter().zip(other.bits[..=h].iter()).all(|(&i1, &i2)| (i1 & i2) == 0)
     }
 
     pub fn is_subset(&self, other: &Self) -> bool {
-        self.bits.iter().zip(other.bits.iter()).all(|(&i1, &i2)| (i1 & i2) == i1)
+        let h = self.h;
+        self.bits[..=h].iter().zip(other.bits[..=h].iter()).all(|(&i1, &i2)| (i1 & i2) == i1)
     }
 
     pub(crate) fn to_array_store(&self) -> ArrayStore {
@@ -348,7 +358,12 @@ impl BitmapStore {
     }
 
     pub fn intersection_len_bitmap(&self, other: &BitmapStore) -> u64 {
-        self.bits.iter().zip(other.bits.iter()).map(|(&a, &b)| (a & b).count_ones() as u64).sum()
+        let h = self.h.min(other.h);
+        self.bits[..=h]
+            .iter()
+            .zip(other.bits[..=h].iter())
+            .map(|(&a, &b)| u64::from((a & b).count_ones()))
+            .sum()
     }
 
     pub(crate) fn intersection_len_interval(&self, interval: &Interval) -> u64 {
@@ -383,11 +398,11 @@ impl BitmapStore {
     }
 
     pub fn iter(&self) -> BitmapIter<&[u64; BITMAP_LENGTH]> {
-        BitmapIter::new(&self.bits)
+        BitmapIter::new(&self.bits, self.h)
     }
 
     pub fn into_iter(self) -> BitmapIter<Box<[u64; BITMAP_LENGTH]>> {
-        BitmapIter::new(self.bits)
+        BitmapIter::new(self.bits, self.h)
     }
 
     pub fn as_array(&self) -> &[u64; BITMAP_LENGTH] {
@@ -397,6 +412,7 @@ impl BitmapStore {
     pub fn clear(&mut self) {
         self.bits.fill(0);
         self.len = 0;
+        self.h = 0;
     }
 
     /// Set N bits that are currently 1 bit from the lower bit to 0.
@@ -425,7 +441,8 @@ impl BitmapStore {
     /// Retains only the elements specified by the predicate.
     pub fn retain(&mut self, mut f: impl FnMut(u16) -> bool) {
         let mut new_len = 0u64;
-        for (key, word) in self.bits.iter_mut().enumerate() {
+        let mut new_h = 0;
+        for (key, word) in self.bits[..=self.h].iter_mut().enumerate() {
             let mut new_word = 0u64;
             let mut remaining = *word;
             while remaining != 0 {
@@ -439,8 +456,12 @@ impl BitmapStore {
                 remaining &= remaining - 1;
             }
             *word = new_word;
+            if new_word != 0 {
+                new_h = key;
+            }
         }
         self.len = new_len;
+        self.h = new_h;
     }
 
     /// Set N bits that are currently 1 bit from the lower bit to 0.
@@ -450,17 +471,19 @@ impl BitmapStore {
             return;
         }
         self.len -= clear_bits;
-        for word in self.bits.iter_mut().rev() {
+        for (key, word) in self.bits[0..=self.h].iter_mut().enumerate().rev() {
             let count = word.count_ones() as u64;
             if clear_bits < count {
                 for _ in 0..clear_bits {
                     *word &= !(1 << (63 - word.leading_zeros()));
                 }
+                self.h = key;
                 return;
             }
             *word = 0;
             clear_bits -= count;
             if clear_bits == 0 {
+                self.h = key.saturating_sub(1);
                 return;
             }
         }
@@ -536,12 +559,13 @@ pub struct BitmapIter<B: Borrow<[u64; BITMAP_LENGTH]>> {
 }
 
 impl<B: Borrow<[u64; BITMAP_LENGTH]>> BitmapIter<B> {
-    fn new(bits: B) -> BitmapIter<B> {
+    /// All words of `bits` after `h` must be zero.
+    fn new(bits: B, h: usize) -> BitmapIter<B> {
         BitmapIter {
             key: 0,
             value: bits.borrow()[0],
-            key_back: BITMAP_LENGTH as u16 - 1,
-            value_back: bits.borrow()[BITMAP_LENGTH - 1],
+            key_back: h as u16,
+            value_back: bits.borrow()[h],
             bits,
         }
     }
@@ -950,6 +974,8 @@ impl BitOrAssign<&ArrayStore> for BitmapStore {
 impl BitAndAssign<&Self> for BitmapStore {
     fn bitand_assign(&mut self, rhs: &Self) {
         op_bitmaps(self, rhs, BitAndAssign::bitand_assign);
+        // Result bits must be in both `self` and `rhs`, so take the smaller `h`.
+        self.h = self.h.min(rhs.h);
     }
 }
 
@@ -1028,5 +1054,163 @@ mod tests {
             store.bits[1023],
             0b11111111111111111111111111111111111111111111111111111111111111
         );
+        assert_eq!(store.h, 1023);
+    }
+
+    #[test]
+    fn test_bitmap_remove_biggest_lowers_h() {
+        let mut store = BitmapStore::new();
+        store.insert_range(0..=15 * 64);
+        store.insert(78 * 64);
+
+        assert_eq!(store.h, 78);
+        store.remove_biggest(1);
+        assert!(store.h < 78);
+        assert_eq!(store.max(), Some(15 * 64));
+
+        store.remove_biggest(1);
+        assert_eq!(store.h, 14);
+        assert_eq!(store.max(), Some(15 * 64 - 1));
+
+        store.remove_biggest(10);
+        assert_eq!(store.max(), Some(14 * 64 + 53));
+        assert_eq!(store.len(), 950);
+    }
+
+    #[test]
+    fn test_bitmap_clear_resets_h() {
+        let mut store = BitmapStore::new();
+        store.insert(65535);
+        assert_eq!(store.h, 1023);
+        store.clear();
+        assert_eq!(store.h, 0);
+        assert_eq!(store.max(), None);
+    }
+
+    #[test]
+    fn test_bitmap_iter_bounded_by_h() {
+        let mut store = BitmapStore::new();
+        store.insert_range(3..=10);
+        assert_eq!(store.h, 0);
+        assert_eq!(store.iter().len(), 8);
+        assert!(store.iter().eq(3..=10));
+        assert!(store.iter().rev().eq((3..=10).rev()));
+        assert_eq!(store.iter().next_range_back(), Some(3..=10));
+
+        // `remove` doesn't lower `h`, so it is left above the highest non-zero word.
+        store.insert_range(60..=200);
+        store.insert(78 * 64);
+        store.remove(78 * 64);
+        assert_eq!(store.h, 78);
+        let expected = (3..=10).chain(60..=200);
+        assert_eq!(store.iter().len(), expected.clone().count());
+        assert!(store.iter().eq(expected.clone()));
+        assert!(store.iter().rev().eq(expected.clone().rev()));
+        assert_eq!(store.iter().next_range_back(), Some(60..=200));
+        assert!(store.clone().into_iter().rev().eq(expected.rev()));
+
+        store.insert_range(65_500..=u16::MAX);
+        assert_eq!(store.h, 1023);
+        let expected = (3..=10).chain(60..=200).chain(65_500..=u16::MAX);
+        assert_eq!(store.iter().len(), expected.clone().count());
+        assert!(store.iter().eq(expected.clone()));
+        assert!(store.iter().rev().eq(expected.clone().rev()));
+        assert_eq!(store.iter().next_back(), Some(u16::MAX));
+        assert_eq!(store.iter().next_range_back(), Some(65_500..=u16::MAX));
+        assert!(store.into_iter().rev().eq(expected.rev()));
+    }
+
+    #[test]
+    fn test_bitmap_is_disjoint_bounded_by_h() {
+        let mut low = BitmapStore::new();
+        low.insert_range(0..=100);
+        let mut high = BitmapStore::new();
+        high.insert_range(101..=65535);
+        assert!(low.is_disjoint(&high));
+        assert!(high.is_disjoint(&low));
+
+        high.insert(100);
+        assert!(!low.is_disjoint(&high));
+        assert!(!high.is_disjoint(&low));
+    }
+
+    #[test]
+    fn test_bitmap_intersection_len_bounded_by_h() {
+        let mut low = BitmapStore::new();
+        low.insert_range(0..=100);
+        let mut high = BitmapStore::new();
+        high.insert_range(90..=65535);
+        assert_eq!(low.intersection_len_bitmap(&high), 11);
+        assert_eq!(high.intersection_len_bitmap(&low), 11);
+    }
+
+    #[test]
+    fn test_bitmap_is_subset_bounded_by_h() {
+        let mut low = BitmapStore::new();
+        low.insert_range(0..=100);
+        let mut all = BitmapStore::new();
+        all.insert_range(0..=65535);
+        assert!(low.is_subset(&all));
+        assert!(!all.is_subset(&low));
+
+        let mut high = BitmapStore::new();
+        high.insert_range(0..=100);
+        high.insert(65535);
+        assert!(low.is_subset(&high));
+        assert!(!high.is_subset(&low));
+    }
+
+    #[test]
+    fn test_bitmap_bitand_lowers_h() {
+        let mut low = BitmapStore::new();
+        low.insert_range(0..=100);
+        let mut all = BitmapStore::new();
+        all.insert_range(0..=65535);
+
+        all &= &low;
+        assert_eq!(all.h, 1);
+        assert_eq!(all.max(), Some(100));
+        assert_eq!(all.len(), 101);
+    }
+
+    #[test]
+    fn test_bitmap_remove_range_lowers_h() {
+        let mut store = BitmapStore::new();
+        store.insert_range(0..=15 * 64 + 40);
+        store.insert(78 * 64);
+
+        assert_eq!(store.remove_range(79 * 64..=65535), 0);
+        assert_eq!(store.h, 78);
+
+        assert_eq!(store.remove_range(62 * 64 + 32..=65535), 1);
+        assert_eq!(store.h, 61);
+        assert_eq!(store.max(), Some(15 * 64 + 40));
+
+        assert_eq!(store.remove_range(15 * 64..=62 * 64 + 32), 41);
+        assert_eq!(store.h, 14);
+        assert_eq!(store.max(), Some(15 * 64 - 1));
+
+        assert_eq!(store.remove_range(14 * 64 + 4..=14 * 64 + 9), 6);
+        assert_eq!(store.h, 14);
+
+        assert_eq!(store.remove_range(14 * 64 + 54..=14 * 64 + 63), 10);
+        assert_eq!(store.h, 14);
+        assert_eq!(store.max(), Some(14 * 64 + 53));
+        assert_eq!(store.len(), 944);
+    }
+
+    #[test]
+    fn test_bitmap_retain_lowers_h() {
+        let mut store = BitmapStore::new();
+        store.insert_range(0..=65535);
+
+        store.retain(|v| v % 2 == 0 && v <= 15 * 64 + 38);
+        assert_eq!(store.h, 15);
+        assert_eq!(store.max(), Some(15 * 64 + 38));
+        assert_eq!(store.len(), 500);
+
+        store.retain(|_| false);
+        assert_eq!(store.h, 0);
+        assert_eq!(store.max(), None);
     }
 }
