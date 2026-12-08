@@ -474,6 +474,14 @@ impl BitmapStore {
         if self.len <= super::ARRAY_LIMIT {
             return Err("cardinality is too small for a bitmap container");
         }
+        let Some(words_after_h) = self.bits.get(self.h + 1..) else {
+            return Err("bitmap highest word index is out of bounds");
+        };
+        for &word in words_after_h {
+            if word != 0 {
+                return Err("bitmap has a non-zero word after its highest word index");
+            }
+        }
         Ok(())
     }
 }
