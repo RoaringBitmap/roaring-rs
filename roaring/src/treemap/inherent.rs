@@ -411,6 +411,7 @@ impl RoaringTreemap {
     }
 
     /// Optimizes the underlying bitmap storage and removes empty partitions.
+    /// See [`RoaringBitmap::optimize`] for when to call it again.
     ///
     /// Returns true if the treemap storage was modified, false if not.
     ///
