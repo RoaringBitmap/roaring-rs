@@ -643,10 +643,10 @@ impl RoaringBitmap {
 
     /// Computes the union between a materialized [`RoaringBitmap`] and a serialized one.
     ///
-    /// Unlike deserializing `other` into a temporary [`RoaringBitmap`] and computing `self | other`,
-    /// this streams container payloads sequentially from `other` and avoids temporary container
-    /// allocations. It only requires [`io::Read`], so it works directly on byte slices, files,
-    /// and network streams without seeking.
+    /// Instead of deserializing into a temporary [`RoaringBitmap`] before unioning, this streams
+    /// container payloads sequentially from `other` using small stack buffers (falling back to the
+    /// heap for large headers or array payloads). It only requires [`io::Read`], so it works
+    /// directly on byte slices, files, and network streams without seeking.
     ///
     /// This method is memory safe and validates container framing, container count, strictly
     /// increasing container keys, non-zero run counts, and run interval bounds/ordering. Like
@@ -715,9 +715,10 @@ impl RoaringBitmap {
 
     /// Computes the union between a materialized [`RoaringBitmap`] and a serialized one in place.
     ///
-    /// This streams container payloads sequentially from `other` directly into `self`'s existing
-    /// containers without allocating temporary container buffers. It only requires [`io::Read`],
-    /// so it works directly on byte slices, files, and network streams without seeking.
+    /// This streams container payloads sequentially from `other` directly into existing containers
+    /// using small stack buffers (falling back to the heap for large headers or array payloads),
+    /// avoiding a temporary [`RoaringBitmap`]. It only requires [`io::Read`], so it works directly
+    /// on byte slices, files, and network streams without seeking.
     ///
     /// This method is memory safe and validates container framing, container count, strictly
     /// increasing container keys, non-zero run counts, and run interval bounds/ordering. Like
