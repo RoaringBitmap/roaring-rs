@@ -347,6 +347,14 @@ impl ArrayStore {
         self.vec.into_iter()
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) fn bitor_slice(&self, rhs: &[u16]) -> ArrayStore {
+        let capacity = self.vec.len() + rhs.len();
+        let mut visitor = VecWriter::new(capacity);
+        vector::or(self.as_slice(), rhs, &mut visitor);
+        ArrayStore::from_vec_unchecked(visitor.into_inner())
+    }
+
     pub fn as_slice(&self) -> &[u16] {
         &self.vec
     }

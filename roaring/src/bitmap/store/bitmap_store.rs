@@ -494,6 +494,45 @@ impl BitmapStore {
         }
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) fn bitor_assign_le_reader<R: std::io::Read>(
+        &mut self,
+        reader: &mut R,
+    ) -> std::io::Result<()> {
+        const CHUNK_WORDS: usize = 128;
+        const _: () = assert!(BITMAP_LENGTH.is_multiple_of(CHUNK_WORDS));
+
+        let mut buf = [0u64; CHUNK_WORDS];
+        let mut total_len = 0u64;
+
+        for chunk_idx in 0..(BITMAP_LENGTH / CHUNK_WORDS) {
+            if let Err(err) = reader.read_exact(bytemuck::cast_slice_mut(&mut buf)) {
+                if chunk_idx > 0 {
+                    self.len = dispatch!(level(), simd => count_bits(simd, &self.bits));
+                    self.h = self.bits.iter().rposition(|&w| w != 0).unwrap_or(0);
+                }
+                return Err(err);
+            }
+            #[cfg(not(target_endian = "little"))]
+            for word in &mut buf {
+                *word = u64::from_le(*word);
+            }
+
+            let start = chunk_idx * CHUNK_WORDS;
+            let dst: &mut [u64; CHUNK_WORDS] =
+                (&mut self.bits[start..start + CHUNK_WORDS]).try_into().unwrap();
+            total_len += dispatch!(level(), simd => bitor_chunk(simd, dst, &buf));
+        }
+
+        self.len = total_len;
+        if self.h < BITMAP_LENGTH - 1 {
+            if let Some(rel) = self.bits[self.h..].iter().rposition(|&w| w != 0) {
+                self.h += rel;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn internal_validate(&self) -> Result<(), &'static str> {
         let expected_len: u64 = self.bits.iter().map(|bits| u64::from(bits.count_ones())).sum();
         if self.len != expected_len {
@@ -1041,6 +1080,27 @@ pub fn key(index: u16) -> usize {
 #[inline]
 pub fn bit(index: u16) -> usize {
     index as usize % 64
+}
+
+#[cfg(feature = "std")]
+#[inline(always)]
+fn bitor_chunk<S: Simd>(simd: S, lhs: &mut [u64; 128], rhs: &[u64; 128]) -> u64 {
+    let (lhs_chunks, []) = lhs.as_chunks_mut::<8>() else {
+        unreachable!();
+    };
+    let (rhs_chunks, []) = rhs.as_chunks::<8>() else {
+        unreachable!();
+    };
+    // 16 chunks of 8 u64s: each u8 lane accumulates at most 16 * 8 = 128 <= u8::MAX.
+    let mut inner_acc = u8x64::splat(simd, 0);
+    for (lhs_chunk, rhs_chunk) in iter::zip(lhs_chunks, rhs_chunks) {
+        let lhs_vec = u64x8::load_array_ref(simd, lhs_chunk);
+        let rhs_vec = u64x8::load_array_ref(simd, rhs_chunk);
+        let result_vec = lhs_vec | rhs_vec;
+        result_vec.store_array(lhs_chunk);
+        inner_acc += result_vec.to_bytes().count_ones();
+    }
+    u64::from(inner_acc.pairwise_widening_add().pairwise_widening_add().reduce_sum())
 }
 
 #[inline(always)]
