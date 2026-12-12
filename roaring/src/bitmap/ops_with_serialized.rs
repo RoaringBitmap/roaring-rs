@@ -756,10 +756,14 @@ impl RoaringBitmap {
             return Ok(());
         }
 
-        let new_keys = count_new_keys(&self.containers, descriptions);
-        if new_keys == 0 {
+        let tail_start = match self.containers.last() {
+            None => 0,
+            Some(last) => descriptions.partition_point(|&[k, _]| k <= last.key),
+        };
+        let prefix_new_keys = count_new_keys(&self.containers, &descriptions[..tail_start]);
+        if prefix_new_keys == 0 {
             let mut cursor = 0usize;
-            for (i, &[key, len_minus_one]) in descriptions.iter().enumerate() {
+            for (i, &[key, len_minus_one]) in descriptions[..tail_start].iter().enumerate() {
                 let cardinality = u64::from(len_minus_one) + 1;
                 let is_run = header.is_run_container(i);
 
@@ -768,7 +772,7 @@ impl RoaringBitmap {
                 } else {
                     let rel = self.containers[cursor..]
                         .binary_search_by_key(&key, |c| c.key)
-                        .expect("verified all keys are present");
+                        .expect("verified all prefix keys are present");
                     cursor + rel
                 };
                 cursor = idx + 1;
@@ -780,9 +784,23 @@ impl RoaringBitmap {
                     &mut other,
                 )?;
             }
+
+            let suffix = &descriptions[tail_start..];
+            if !suffix.is_empty() {
+                self.containers.reserve(suffix.len());
+                for (offset, &[key, len_minus_one]) in suffix.iter().enumerate() {
+                    let i = tail_start + offset;
+                    let cardinality = u64::from(len_minus_one) + 1;
+                    let is_run = header.is_run_container(i);
+                    let decoded =
+                        decode_container_from_reader(key, cardinality, is_run, &mut other)?;
+                    self.containers.push(decoded);
+                }
+            }
             return Ok(());
         }
 
+        let new_keys = prefix_new_keys + (descriptions.len() - tail_start);
         let old = mem::take(&mut self.containers);
         let mut merged = Vec::with_capacity(old.len() + new_keys);
         let mut old_iter = old.into_iter().peekable();
@@ -1105,15 +1123,53 @@ mod test {
     }
 
     #[test]
+    fn union_assign_with_serialized_append_only_avoids_rebuilding() {
+        let mut acc = RoaringBitmap::new();
+        let mut expected = RoaringBitmap::new();
+        let mut cap_changes = 0usize;
+        let mut prev_cap = acc.containers.capacity();
+
+        for key in 0u16..500 {
+            let mut part = RoaringBitmap::new();
+            part.insert((u32::from(key) << 16) | 7);
+            let bytes = serialize(&part);
+            acc.union_assign_with_serialized_unchecked(&bytes[..]).unwrap();
+            expected |= &part;
+
+            let cap = acc.containers.capacity();
+            if cap != prev_cap {
+                cap_changes += 1;
+                prev_cap = cap;
+            }
+        }
+
+        assert_eq!(acc, expected);
+        assert_eq!(acc.internal_validate(), Ok(()));
+        // Amortized Vec growth should reallocate O(log N) times, not once per append.
+        assert!(cap_changes <= 15, "expected amortized growth, got {cap_changes} reallocations");
+
+        // Also verify existing prefix + trailing suffix in one call appends in place.
+        let mut mixed = make_array_bitmap(0, 0, 10, 2) | make_array_bitmap(2, 0, 10, 2);
+        let rhs = make_array_bitmap(2, 1, 10, 3) | make_array_bitmap(5, 0, 10, 2);
+        mixed.containers.reserve(8);
+        let ptr_before = mixed.containers.as_ptr();
+        mixed.union_assign_with_serialized_unchecked(&serialize(&rhs)[..]).unwrap();
+        assert_eq!(mixed.containers.as_ptr(), ptr_before);
+        assert_eq!(mixed, make_array_bitmap(0, 0, 10, 2) | make_array_bitmap(2, 0, 10, 2) | rhs);
+    }
+
+    #[test]
     fn union_with_serialized_malformed_and_truncated_inputs() {
-        let base_bitmap = make_bitmap_container_bitmap(0, 0) | make_array_bitmap(1, 0, 100, 2);
+        let base_bitmap = make_bitmap_container_bitmap(0, 0) | make_array_bitmap(4, 0, 100, 2);
 
         let compact_cases = [
             serialize(&make_array_bitmap(0, 1, 100, 3)),
             serialize(&make_run_bitmap(0, &[(10, 500), (1000, 2000)])),
             serialize(&make_run_bitmap(5, &[(0, 100)])),
-            // Mix existing key (0) and new key (5) so truncation hits both merge branches.
+            // Existing key (0) + trailing new key (5) exercises the append-only fast path.
             serialize(&(make_array_bitmap(0, 1, 10, 3) | make_array_bitmap(5, 0, 10, 2))),
+            // Existing key (0) + interleaved new key (2) exercises the full merge rebuild path.
+            serialize(&(make_array_bitmap(0, 1, 10, 3) | make_array_bitmap(2, 0, 10, 2))),
         ];
 
         for valid in &compact_cases {
@@ -1128,10 +1184,11 @@ mod test {
             }
         }
 
-        // Targeted header and chunk-boundary cuts on 8 KiB bitmap payloads (existing + new key).
+        // Targeted header and chunk-boundary cuts on 8 KiB bitmap payloads.
         for bitmap_case in [
             serialize(&make_bitmap_container_bitmap(0, 1)),
             serialize(&(make_bitmap_container_bitmap(0, 1) | make_bitmap_container_bitmap(5, 0))),
+            serialize(&(make_bitmap_container_bitmap(0, 1) | make_bitmap_container_bitmap(2, 0))),
         ] {
             let mut cuts: Vec<usize> = (0..32).collect();
             for chunk in 1..=8usize {
