@@ -259,10 +259,9 @@ impl Container {
                 true
             }
             Store::Array(array) => {
-                let size_as_array = array.byte_size();
-                let num_runs = self.store.count_runs();
-                let size_as_run = IntervalStore::serialized_byte_size(num_runs);
-                if size_as_array <= size_as_run {
+                debug_assert!(!array.is_empty(), "an empty array would become a larger run store");
+                let max_runs = IntervalStore::max_runs_smaller_than(array.byte_size());
+                if array.count_runs_up_to(max_runs) > max_runs {
                     return false;
                 }
                 self.store = self.store.to_run();

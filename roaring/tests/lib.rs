@@ -152,6 +152,31 @@ fn optimize_run() {
 }
 
 #[test]
+fn optimize_small_array_picks_smaller_store() {
+    // Every length and run count up to 40 values, which crosses from the scalar count for short
+    // arrays to the SIMD one and includes each tie where both stores are the same size.
+    for len in 1..=40u32 {
+        for runs in 1..=len {
+            let mut values = Vec::new();
+            let mut next = 0;
+            for run in 0..runs {
+                let run_len = len / runs + u32::from(run < len % runs);
+                values.extend(next..next + run_len);
+                next += run_len + 1;
+            }
+            let expect_run = 2 + 4 * runs < 2 * len;
+
+            let mut bitmap = RoaringBitmap::from_sorted_iter(values.iter().copied()).unwrap();
+            assert_eq!(bitmap.optimize(), expect_run, "len {len}, runs {runs}");
+            let stats = bitmap.statistics();
+            assert_eq!(stats.n_run_containers, u32::from(expect_run), "len {len}, runs {runs}");
+            assert_eq!(stats.n_array_containers, u32::from(!expect_run), "len {len}, runs {runs}");
+            assert!(bitmap.iter().eq(values.iter().copied()), "len {len}, runs {runs}");
+        }
+    }
+}
+
+#[test]
 fn statistics_array_count_remains_u32() {
     let bitmap = RoaringBitmap::from_iter([1, 2, 65_536]);
     let stats = bitmap.statistics();

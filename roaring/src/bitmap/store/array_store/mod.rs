@@ -351,6 +351,18 @@ impl ArrayStore {
         &self.vec
     }
 
+    /// Returns the number of runs of consecutive values.
+    ///
+    /// Counting may stop early once the count exceeds `limit`: a result greater than `limit` is only a
+    /// lower bound on the number of runs, while a result of at most `limit` is exact.
+    pub fn count_runs_up_to(&self, limit: u64) -> u64 {
+        // Many arrays are tiny, and for them the SIMD dispatch costs more than the count.
+        if self.vec.len() < 16 {
+            return scalar::count_runs(&self.vec);
+        }
+        vector::count_runs_up_to(&self.vec, limit)
+    }
+
     /// Retains only the elements specified by the predicate.
     pub fn retain(&mut self, mut f: impl FnMut(u16) -> bool) {
         // Idea to avoid branching from "Engineering Fast Indexes for Big Data
@@ -519,10 +531,22 @@ impl BitXor<Self> for &ArrayStore {
     }
 }
 
+/// Splits `values` into `(cur, prev)`: equal-length slices where `prev[i]` is the value just
+/// before `cur[i]`, i.e. `values[1..]` and `values[..len - 1]`.
+///
+/// Returns `None` if `values` is empty.
+#[inline]
+fn split_cur_prev(values: &[u16]) -> Option<(&[u16], &[u16])> {
+    let cur = values.get(1..)?;
+    let prev = &values[..cur.len()];
+    Some((cur, prev))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bitmap::store::Store;
+    use fearless_simd::{dispatch, Level};
     use proptest::collection::btree_set;
     use proptest::prelude::*;
 
@@ -760,6 +784,70 @@ mod tests {
             large in btree_set(0..=u16::MAX, 0..=4096),
         ) {
             assert_and_matches_merge(small.into_iter().collect(), large.into_iter().collect());
+        }
+    }
+
+    fn count_runs_scalar(values: &[u16]) -> u64 {
+        let mut runs = 0;
+        let mut prev = None;
+        for &v in values {
+            let v = u32::from(v);
+            if prev.map(|p| p + 1) != Some(v) {
+                runs += 1;
+            }
+            prev = Some(v);
+        }
+        runs
+    }
+
+    /// Checks that `count_runs_up_to` is exact up to the limit, and above it returns a lower bound
+    /// that still exceeds the limit.
+    fn assert_count_runs_up_to(values: &[u16]) {
+        let expected = count_runs_scalar(values);
+        assert_eq!(scalar::count_runs(values), expected, "len {}", values.len());
+        let half = values.len() as u64 / 2;
+        let detected = Level::try_detect().unwrap_or_else(Level::baseline);
+        for level in [detected, Level::baseline()] {
+            for limit in [0, 1, 7, 100, 1000, 2000, half, expected, u64::MAX] {
+                let got =
+                    dispatch!(level, simd => vector::count_runs_up_to_impl(simd, values, limit));
+                if expected <= limit {
+                    assert_eq!(got, expected, "limit {limit}, len {}", values.len());
+                } else {
+                    assert!(
+                        limit < got && got <= expected,
+                        "limit {limit}, got {got}, expected {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_count_runs_edge_cases() {
+        for len in 0..=100u16 {
+            let contiguous: Vec<u16> = (0..len).collect();
+            assert_count_runs_up_to(&contiguous);
+            let gapped: Vec<u16> = (0..len).map(|v| v * 2).collect();
+            assert_count_runs_up_to(&gapped);
+            let pairs: Vec<u16> = (0..len).map(|v| v + v / 2).collect();
+            assert_count_runs_up_to(&pairs);
+            let top: Vec<u16> = (u16::MAX - len..=u16::MAX).collect();
+            assert_count_runs_up_to(&top);
+        }
+        let full: Vec<u16> = (0..=u16::MAX).collect();
+        assert_count_runs_up_to(&full);
+        let evens: Vec<u16> = (0..=u16::MAX).step_by(2).collect();
+        assert_count_runs_up_to(&evens);
+    }
+
+    proptest! {
+        // Up to 4096 of 8192 values gives densities from sparse to half full, so runs vary from
+        // single values to long stretches, and the largest sets span 16 batches.
+        #[test]
+        fn proptest_count_runs(values in btree_set(0..8192u16, ..=4096)) {
+            let values: Vec<u16> = values.into_iter().collect();
+            assert_count_runs_up_to(&values);
         }
     }
 }

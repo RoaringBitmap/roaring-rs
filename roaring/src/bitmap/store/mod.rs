@@ -309,18 +309,7 @@ impl Store {
 
     pub fn count_runs(&self) -> u64 {
         match self {
-            Array(vec) => {
-                vec.iter()
-                    .fold((-2, 0u64), |(prev, runs), &v| {
-                        let new = v as i32;
-                        if prev + 1 != new {
-                            (new, runs + 1)
-                        } else {
-                            (new, runs)
-                        }
-                    })
-                    .1
-            }
+            Array(vec) => vec.count_runs_up_to(u64::MAX),
             Bitmap(bits) => {
                 let mut num_runs = 0u64;
 
