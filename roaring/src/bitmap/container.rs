@@ -248,24 +248,15 @@ impl Container {
     }
 
     pub fn optimize(&mut self) -> bool {
-        match &mut self.store {
-            Store::Bitmap(_) => {
-                let num_runs = self.store.count_runs();
-                let size_as_run = IntervalStore::serialized_byte_size(num_runs);
-                if BITMAP_BYTES <= size_as_run {
-                    return false;
-                }
-                self.store = self.store.to_run();
-                true
+        let smaller_as_run = match &self.store {
+            Store::Bitmap(bits) => {
+                let max_runs = IntervalStore::max_runs_smaller_than(BITMAP_BYTES);
+                bits.count_runs_up_to(max_runs) <= max_runs
             }
             Store::Array(array) => {
                 debug_assert!(!array.is_empty(), "an empty array would become a larger run store");
                 let max_runs = IntervalStore::max_runs_smaller_than(array.byte_size());
-                if array.count_runs_up_to(max_runs) > max_runs {
-                    return false;
-                }
-                self.store = self.store.to_run();
-                true
+                array.count_runs_up_to(max_runs) <= max_runs
             }
             Store::Run(runs) => {
                 let size_as_run = runs.byte_size();
@@ -280,9 +271,13 @@ impl Container {
                     return true;
                 }
                 self.store = Store::Bitmap(runs.to_bitmap());
-                true
+                return true;
             }
+        };
+        if smaller_as_run {
+            self.store = self.store.to_run();
         }
+        smaller_as_run
     }
 
     pub fn remove_run_compression(&mut self) -> bool {

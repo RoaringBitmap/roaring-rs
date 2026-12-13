@@ -177,6 +177,22 @@ fn optimize_small_array_picks_smaller_store() {
 }
 
 #[test]
+fn optimize_bitmap_picks_smaller_store() {
+    // Runs of 3 values keep the container a bitmap, and around 2047 runs a run store stops being
+    // smaller than its 8 KiB.
+    for runs in 2040..=2056u32 {
+        let mut bitmap: RoaringBitmap = (0..runs).flat_map(|run| run * 5..run * 5 + 3).collect();
+        assert_eq!(bitmap.statistics().n_bitset_containers, 1);
+        let expect_run = 2 + 4 * runs < 8192;
+        assert_eq!(bitmap.optimize(), expect_run, "runs {runs}");
+        let stats = bitmap.statistics();
+        assert_eq!(stats.n_run_containers, u32::from(expect_run), "runs {runs}");
+        assert_eq!(stats.n_bitset_containers, u32::from(!expect_run), "runs {runs}");
+        assert_eq!(bitmap.len(), u64::from(3 * runs));
+    }
+}
+
+#[test]
 fn statistics_array_count_remains_u32() {
     let bitmap = RoaringBitmap::from_iter([1, 2, 65_536]);
     let stats = bitmap.statistics();
