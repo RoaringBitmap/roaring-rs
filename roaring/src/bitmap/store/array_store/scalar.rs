@@ -154,3 +154,22 @@ pub fn xor(lhs: &[u16], rhs: &[u16], visitor: &mut impl BinaryOperationVisitor) 
     visitor.visit_slice(&lhs[i..]);
     visitor.visit_slice(&rhs[j..]);
 }
+
+/// Returns the number of runs of consecutive values in the sorted, deduplicated `values`.
+pub fn count_runs(values: &[u16]) -> u64 {
+    let Some((cur, prev)) = super::split_cur_prev(values) else {
+        return 0;
+    };
+    1 + count_run_starts(cur, prev)
+}
+
+/// Returns how many `cur[i]` start a new run, i.e. are not `prev[i] + 1`.
+#[inline]
+pub fn count_run_starts(cur: &[u16], prev: &[u16]) -> u64 {
+    debug_assert_eq!(cur.len(), prev.len());
+    let mut starts = 0;
+    for (&cur, &prev) in core::iter::zip(cur, prev) {
+        starts += u64::from(prev.wrapping_add(1) != cur);
+    }
+    starts
+}

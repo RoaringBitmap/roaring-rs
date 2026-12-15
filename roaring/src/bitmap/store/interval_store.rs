@@ -42,6 +42,14 @@ impl IntervalStore {
         RUN_NUM_BYTES + (RUN_ELEMENT_BYTES * run_amount as usize)
     }
 
+    /// Returns the most runs a store can have while serializing to fewer than `bytes` bytes.
+    ///
+    /// No store is smaller than `RUN_NUM_BYTES`, but for `bytes <= RUN_NUM_BYTES` this returns 0
+    /// rather than failing.
+    pub const fn max_runs_smaller_than(bytes: usize) -> u64 {
+        (bytes.saturating_sub(RUN_NUM_BYTES + 1) / RUN_ELEMENT_BYTES) as u64
+    }
+
     #[cfg(feature = "std")]
     pub fn from_vec_unchecked(vec: Vec<Interval>) -> Self {
         #[cfg(debug_assertions)]
@@ -1063,6 +1071,15 @@ impl Interval {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_runs_smaller_than() {
+        for bytes in RUN_NUM_BYTES + 1..=8192 {
+            let max_runs = IntervalStore::max_runs_smaller_than(bytes);
+            assert!(IntervalStore::serialized_byte_size(max_runs) < bytes, "bytes {bytes}");
+            assert!(IntervalStore::serialized_byte_size(max_runs + 1) >= bytes, "bytes {bytes}");
+        }
+    }
 
     #[test]
     fn insert_empty() {

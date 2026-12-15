@@ -358,6 +358,52 @@ fn sub_impl<S: Simd>(simd: S, lhs: &[u16], rhs: &[u16], visitor: &mut impl Binar
     scalar::sub(&lhs[LANES * i..], rhs_tail, visitor);
 }
 
+/// The SIMD implementation of [`ArrayStore::count_runs_up_to`], for the sorted, deduplicated
+/// `values` of an array store.
+///
+/// [`ArrayStore::count_runs_up_to`]: super::ArrayStore::count_runs_up_to
+pub fn count_runs_up_to(values: &[u16], limit: u64) -> u64 {
+    dispatch!(level(), simd => count_runs_up_to_impl(simd, values, limit))
+}
+
+// Compilers vectorize the scalar loop, but counting continuations in 16-bit lanes is faster, and
+// batching the counts lets us check `limit` along the way.
+#[simd]
+pub(super) fn count_runs_up_to_impl<S: Simd>(simd: S, values: &[u16], limit: u64) -> u64 {
+    const BATCH_LEN: usize = 256;
+
+    let Some((cur, prev)) = super::split_cur_prev(values) else {
+        return 0;
+    };
+
+    let lanes = S::u16s::LEN;
+    let (cur, cur_tail) = cur.split_at(cur.len() / lanes * lanes);
+    let (prev, prev_tail) = prev.split_at(cur.len());
+    let mut runs = 1;
+
+    // Otherwise the inner `chunks_exact` would skip values.
+    const { assert!(BATCH_LEN.is_multiple_of(S::u16s::LEN)) };
+    let batches = core::iter::zip(cur.chunks(BATCH_LEN), prev.chunks(BATCH_LEN));
+    for (cur_batch, prev_batch) in batches {
+        let mut lane_continuations = S::u16s::splat(simd, 0);
+        let chunks = core::iter::zip(cur_batch.chunks_exact(lanes), prev_batch.chunks_exact(lanes));
+        for (cur_chunk, prev_chunk) in chunks {
+            let cur_chunk = S::u16s::from_slice(simd, cur_chunk);
+            let prev_chunk = S::u16s::from_slice(simd, prev_chunk);
+            let neg_one_if_continues = cur_chunk.simd_eq(prev_chunk + 1).to_vector();
+            lane_continuations -= neg_one_if_continues.bitcast::<S::u16s>();
+        }
+        // The lanes sum to at most `BATCH_LEN`, so the u16 sum cannot wrap.
+        const { assert!(BATCH_LEN <= u16::MAX as usize) };
+        let continuations = u64::from(lane_continuations.reduce_sum());
+        runs += cur_batch.len() as u64 - continuations;
+        if runs > limit {
+            return runs;
+        }
+    }
+    runs + scalar::count_run_starts(cur_tail, prev_tail)
+}
+
 /// Compare all lanes in `a` to all lanes in `b`
 ///
 /// Returns result mask will be set if any lane at `a[i]` is in any lane of `b`

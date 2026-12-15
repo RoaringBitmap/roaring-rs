@@ -307,38 +307,6 @@ impl Store {
         }
     }
 
-    pub fn count_runs(&self) -> u64 {
-        match self {
-            Array(vec) => {
-                vec.iter()
-                    .fold((-2, 0u64), |(prev, runs), &v| {
-                        let new = v as i32;
-                        if prev + 1 != new {
-                            (new, runs + 1)
-                        } else {
-                            (new, runs)
-                        }
-                    })
-                    .1
-            }
-            Bitmap(bits) => {
-                let mut num_runs = 0u64;
-
-                for i in 0..BITMAP_LENGTH - 1 {
-                    let word = bits.as_array()[i];
-                    let next_word = bits.as_array()[i + 1];
-                    num_runs +=
-                        ((word << 1) & !word).count_ones() as u64 + ((word >> 63) & !next_word);
-                }
-
-                let last = bits.as_array()[BITMAP_LENGTH - 1];
-                num_runs += ((last << 1) & !last).count_ones() as u64 + (last >> 63);
-                num_runs
-            }
-            Run(intervals) => intervals.run_amount(),
-        }
-    }
-
     pub(crate) fn to_bitmap(&self) -> Store {
         match self {
             Array(arr) => Bitmap(arr.to_bitmap_store()),

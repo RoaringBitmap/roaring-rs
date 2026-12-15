@@ -321,6 +321,14 @@ impl BitmapStore {
         self.len == 0
     }
 
+    /// Returns the number of runs of consecutive set bits.
+    ///
+    /// Counting may stop early once the count exceeds `limit`: a result greater than `limit` is only
+    /// a lower bound on the number of runs, while a result of at most `limit` is exact.
+    pub fn count_runs_up_to(&self, limit: u64) -> u64 {
+        dispatch!(level(), simd => count_runs_up_to_impl(simd, &self.bits, limit))
+    }
+
     pub fn min(&self) -> Option<u16> {
         self.bits
             .iter()
@@ -609,6 +617,63 @@ fn count_bits<S: Simd>(simd: S, bits: &[u64; BITMAP_LENGTH]) -> u64 {
         return native_popcount(simd, bits);
     }
     harley_seal_popcount(simd, bits)
+}
+
+/// Returns the bits of `cur` that start a run, where each lane of `prev` is the word before the
+/// same lane of `cur`.
+#[inline(always)]
+fn run_start_bits<S: Simd>(cur: u64x8<S>, prev: u64x8<S>) -> u64x8<S> {
+    cur & !((cur << 1) | (prev >> 63))
+}
+
+/// Returns how many bits of `cur` start a run, where `prev[i]` is the word before `cur[i]`.
+///
+/// The scalar counterpart of [`run_start_bits`].
+#[inline]
+fn count_run_starts_scalar(cur: &[u64], prev: &[u64]) -> u64 {
+    debug_assert_eq!(cur.len(), prev.len());
+    let mut starts = 0;
+    for (&cur, &prev) in iter::zip(cur, prev) {
+        starts += u64::from((cur & !((cur << 1) | (prev >> 63))).count_ones());
+    }
+    starts
+}
+
+// Loading `prev` one word behind `cur` carries the top bit of each word into the next without
+// any state between vectors.
+#[inline(always)]
+fn count_runs_up_to_impl<S: Simd>(simd: S, bits: &[u64; BITMAP_LENGTH], limit: u64) -> u64 {
+    const BATCH_LEN: usize = 64;
+
+    let cur = &bits[1..];
+    let prev = &bits[..cur.len()];
+
+    let lanes = u64x8::<S>::LEN;
+    let (cur, cur_tail) = cur.split_at(cur.len() / lanes * lanes);
+    let (prev, prev_tail) = prev.split_at(cur.len());
+    // No run continues into the first word.
+    let mut runs = count_run_starts_scalar(&bits[..1], &[0]);
+
+    // Otherwise the inner `chunks_exact` would skip words.
+    const { assert!(BATCH_LEN.is_multiple_of(u64x8::<S>::LEN)) };
+    let batches = iter::zip(cur.chunks(BATCH_LEN), prev.chunks(BATCH_LEN));
+    for (cur_batch, prev_batch) in batches {
+        let mut byte_run_starts = u8x64::splat(simd, 0);
+        let chunks = iter::zip(cur_batch.chunks_exact(lanes), prev_batch.chunks_exact(lanes));
+        for (cur_chunk, prev_chunk) in chunks {
+            let cur_chunk = u64x8::from_slice(simd, cur_chunk);
+            let prev_chunk = u64x8::from_slice(simd, prev_chunk);
+            byte_run_starts += run_start_bits(cur_chunk, prev_chunk).to_bytes().count_ones();
+        }
+        // Run starts are never adjacent, so each byte lane gains at most 4 per chunk.
+        const { assert!(4 * (BATCH_LEN / u64x8::<S>::LEN) <= u8::MAX as usize) };
+        let byte_run_starts = byte_run_starts.pairwise_widening_add().pairwise_widening_add();
+        runs += u64::from(byte_run_starts.reduce_sum());
+        if runs > limit {
+            return runs;
+        }
+    }
+    runs + count_run_starts_scalar(cur_tail, prev_tail)
 }
 
 // this can be done in 3 instructions on x86-64 with bmi2 with: tzcnt(pdep(1 << rank, value))
@@ -1368,5 +1433,102 @@ mod tests {
         let mut only_one = [0; BITMAP_LENGTH];
         *only_one.last_mut().unwrap() = 1;
         validate_popcounts_equal(level, &only_one, "only one");
+    }
+
+    fn count_runs_scalar(bits: &[u64; BITMAP_LENGTH]) -> u64 {
+        let mut runs = 0;
+        let mut prev_set = false;
+        for bit in 0..BITMAP_LENGTH * 64 {
+            let set = bits[bit / 64] & (1 << (bit % 64)) != 0;
+            if set && !prev_set {
+                runs += 1;
+            }
+            prev_set = set;
+        }
+        runs
+    }
+
+    /// Checks that `count_runs_up_to` is exact up to the limit, and above it returns a lower bound
+    /// that still exceeds the limit.
+    fn assert_count_runs_up_to(bits: &[u64; BITMAP_LENGTH], name: &str) {
+        let expected = count_runs_scalar(bits);
+        let scalar = count_run_starts_scalar(&bits[..1], &[0])
+            + count_run_starts_scalar(&bits[1..], &bits[..BITMAP_LENGTH - 1]);
+        assert_eq!(scalar, expected, "{name}");
+        let half = expected / 2;
+        let detected = Level::try_detect().unwrap_or_else(Level::baseline);
+        for level in [detected, Level::baseline()] {
+            for limit in [0, 1, 100, 2047, half, expected, u64::MAX] {
+                let got = dispatch!(level, simd => count_runs_up_to_impl(simd, bits, limit));
+                if expected <= limit {
+                    assert_eq!(got, expected, "{name}, limit {limit}");
+                } else {
+                    assert!(
+                        limit < got && got <= expected,
+                        "{name}, limit {limit}, got {got}, expected {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_count_runs_edge_cases() {
+        assert_count_runs_up_to(&[0; _], "empty");
+        assert_count_runs_up_to(&[!0; _], "full");
+        assert_count_runs_up_to(&[0x5555_5555_5555_5555; _], "odd bits");
+        assert_count_runs_up_to(&[0xAAAA_AAAA_AAAA_AAAA; _], "even bits");
+        assert_count_runs_up_to(&[1 << 63; _], "top bit");
+        assert_count_runs_up_to(&[1; _], "bottom bit");
+        assert_count_runs_up_to(&[(1 << 63) | 1; _], "runs across words");
+
+        // Runs from the first word into the vectors, across vectors, across the 64-word batches
+        // between limit checks, and from the vectors into the scalar tail. The vectors start at
+        // word 1, after which whole vectors of 8 words run up to the tail.
+        let tail = 1 + (BITMAP_LENGTH - 1) / 8 * 8;
+        for word in [
+            0,
+            1,
+            7,
+            8,
+            9,
+            16,
+            64,
+            65,
+            tail - 2,
+            tail - 1,
+            tail,
+            BITMAP_LENGTH - 2,
+            BITMAP_LENGTH - 1,
+        ] {
+            let mut bits = [0; BITMAP_LENGTH];
+            bits[word] = 1 << 63;
+            if word + 1 < BITMAP_LENGTH {
+                bits[word + 1] = 1;
+            }
+            assert_count_runs_up_to(&bits, &format!("run across word {word}"));
+            bits[word] = !0;
+            assert_count_runs_up_to(&bits, &format!("full word {word}"));
+        }
+    }
+
+    proptest::proptest! {
+        // Words are empty, full, or random at a few densities, so the run counts vary widely.
+        #[test]
+        fn proptest_count_runs(
+            words in proptest::collection::vec((0u8..5, proptest::prelude::any::<[u64; 2]>()), BITMAP_LENGTH)
+        ) {
+            let mut bits = [0; BITMAP_LENGTH];
+            for (word, (kind, [a, b])) in core::iter::zip(&mut bits, words) {
+                *word = match kind {
+                    0 => 0,
+                    1 => !0,
+                    2 => a,
+                    3 => a & b,
+                    _ => a | b,
+                };
+            }
+            assert_count_runs_up_to(&bits, "random");
+        }
     }
 }
