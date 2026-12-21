@@ -20,8 +20,7 @@ license = "MIT OR Apache-2.0"
 bytemuck = { workspace = true, optional = true }
 byteorder = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
-# At least one of std and libm is required; std overrides libm.
-fearless_simd = { workspace = true, features = ["libm"] }
+fearless_simd = { workspace = true }
 fearless_simd_macros = { workspace = true }
 
 [features]
