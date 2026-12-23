@@ -562,66 +562,43 @@ impl RoaringTreemap {
 pub struct BitmapIter<'a> {
     treemap: &'a BTreeMap<u32, RoaringBitmap>,
     range: btree_map::Range<'a, u32, RoaringBitmap>,
-    latest_front_idx: Option<u32>,
-    latest_back_idx: Option<u32>,
 }
 
 impl<'a> BitmapIter<'a> {
     fn new(treemap: &'a BTreeMap<u32, RoaringBitmap>) -> Self {
-        let range = treemap.range(..);
-        Self { treemap, range, latest_back_idx: None, latest_front_idx: None }
+        Self { treemap, range: treemap.range(..) }
+    }
+
+    /// The first and the last key that are left, if there are any.
+    fn remaining_keys(&self) -> Option<(u32, u32)> {
+        let (&first, _) = self.range.clone().next()?;
+        let (&last, _) = self.range.clone().next_back()?;
+        Some((first, last))
     }
 
     fn advance_to(&mut self, new_front_idx: u32) {
-        match self.latest_back_idx {
-            Some(latest_back_idx) => match self.latest_front_idx {
-                Some(last_idx) if last_idx >= new_front_idx => {}
-                _ => {
-                    // if asked to advance to beyond the back iterator,
-                    // update the self.range iterator to be empty
-                    if new_front_idx >= latest_back_idx {
-                        self.range = self.treemap.range(0..1);
-                        self.range.next_back();
-                    } else {
-                        // otherwise shrink the remaining range from the front
-                        self.range = self.treemap.range(new_front_idx..latest_back_idx);
-                    }
-
-                    // self.range = self.treemap.range(new_front_idx..latest_back_idx);
-                }
-            },
-            None => match self.latest_front_idx {
-                Some(latest_idx) if latest_idx >= new_front_idx => {}
-                _ => {
-                    self.range = self.treemap.range(new_front_idx..);
-                }
-            },
+        match self.remaining_keys() {
+            Some((first, last)) if first < new_front_idx => {
+                self.range = if new_front_idx <= last {
+                    self.treemap.range(new_front_idx..=last)
+                } else {
+                    self.treemap.range(..0)
+                };
+            }
+            _ => {}
         }
     }
 
     fn advance_back_to(&mut self, new_back_idx: u32) {
-        match self.latest_front_idx {
-            Some(latest_front_idx) => match self.latest_back_idx {
-                // do nothing if asked to advance back to a higher index than the back is already at
-                Some(latest_back_idx) if latest_back_idx <= new_back_idx => {}
-                _ => {
-                    // if asked to advance back to beyond the front iterator,
-                    // update the self.range iterator to be empty
-                    if new_back_idx <= latest_front_idx {
-                        self.range = self.treemap.range(0..1);
-                        self.range.next_back();
-                    } else {
-                        // otherwise shrink the remaining range from the back
-                        self.range = self.treemap.range((latest_front_idx + 1)..new_back_idx);
-                    }
-                }
-            },
-            None => match self.latest_back_idx {
-                Some(latest_back_idx) if latest_back_idx <= new_back_idx => {}
-                _ => {
-                    self.range = self.treemap.range(..=new_back_idx);
-                }
-            },
+        match self.remaining_keys() {
+            Some((first, last)) if last > new_back_idx => {
+                self.range = if new_back_idx >= first {
+                    self.treemap.range(first..=new_back_idx)
+                } else {
+                    self.treemap.range(..0)
+                };
+            }
+            _ => {}
         }
     }
 
@@ -635,16 +612,7 @@ impl<'a> Iterator for BitmapIter<'a> {
     type Item = (u32, &'a RoaringBitmap);
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.range.next().map(|(&p, b)| (p, b)) {
-            None => {
-                self.latest_front_idx = None;
-                None
-            }
-            Some((next_idx, next_map)) => {
-                self.latest_front_idx = Some(next_idx);
-                Some((next_idx, next_map))
-            }
-        }
+        self.range.next().map(|(&p, b)| (p, b))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -660,15 +628,6 @@ impl FromIterator<(u32, RoaringBitmap)> for RoaringTreemap {
 
 impl DoubleEndedIterator for BitmapIter<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        match self.range.next_back().map(|(&p, b)| (p, b)) {
-            None => {
-                self.latest_back_idx = None;
-                None
-            }
-            Some((next_back_idx, next_back_map)) => {
-                self.latest_back_idx = Some(next_back_idx);
-                Some((next_back_idx, next_back_map))
-            }
-        }
+        self.range.next_back().map(|(&p, b)| (p, b))
     }
 }
