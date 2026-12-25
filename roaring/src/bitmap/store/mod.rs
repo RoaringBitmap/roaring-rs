@@ -1090,6 +1090,71 @@ impl Iter<'_> {
             Iter::RunOwned(inner) => inner.next_many(high, dst),
         }
     }
+    pub(crate) fn advance_nth(&mut self, n: &mut usize) -> Option<u16> {
+        match self {
+            Iter::Array(inner) => {
+                let len = inner.len();
+                if *n < len {
+                    inner.nth(*n).copied()
+                } else {
+                    *n -= len;
+                    if let Some(last) = len.checked_sub(1) {
+                        inner.nth(last);
+                    }
+                    None
+                }
+            }
+            Iter::Vec(inner) => {
+                let len = inner.len();
+                if *n < len {
+                    inner.nth(*n)
+                } else {
+                    *n -= len;
+                    if let Some(last) = len.checked_sub(1) {
+                        inner.nth(last);
+                    }
+                    None
+                }
+            }
+            Iter::BitmapBorrowed(inner) => inner.advance_nth(n),
+            Iter::BitmapOwned(inner) => inner.advance_nth(n),
+            Iter::RunOwned(inner) => inner.advance_nth(n),
+            Iter::RunBorrowed(inner) => inner.advance_nth(n),
+        }
+    }
+
+    pub(crate) fn advance_nth_back(&mut self, n: &mut usize) -> Option<u16> {
+        match self {
+            Iter::Array(inner) => {
+                let len = inner.len();
+                if *n < len {
+                    inner.nth_back(*n).copied()
+                } else {
+                    *n -= len;
+                    if let Some(last) = len.checked_sub(1) {
+                        inner.nth_back(last);
+                    }
+                    None
+                }
+            }
+            Iter::Vec(inner) => {
+                let len = inner.len();
+                if *n < len {
+                    inner.nth_back(*n)
+                } else {
+                    *n -= len;
+                    if let Some(last) = len.checked_sub(1) {
+                        inner.nth_back(last);
+                    }
+                    None
+                }
+            }
+            Iter::BitmapBorrowed(inner) => inner.advance_nth_back(n),
+            Iter::BitmapOwned(inner) => inner.advance_nth_back(n),
+            Iter::RunOwned(inner) => inner.advance_nth_back(n),
+            Iter::RunBorrowed(inner) => inner.advance_nth_back(n),
+        }
+    }
 }
 
 impl DoubleEndedIterator for Iter<'_> {
@@ -1101,6 +1166,17 @@ impl DoubleEndedIterator for Iter<'_> {
             Iter::BitmapOwned(inner) => inner.next_back(),
             Iter::RunOwned(inner) => inner.next_back(),
             Iter::RunBorrowed(inner) => inner.next_back(),
+        }
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        match self {
+            Iter::Array(inner) => inner.nth_back(n).copied(),
+            Iter::Vec(inner) => inner.nth_back(n),
+            Iter::BitmapBorrowed(inner) => inner.nth_back(n),
+            Iter::BitmapOwned(inner) => inner.nth_back(n),
+            Iter::RunOwned(inner) => inner.nth_back(n),
+            Iter::RunBorrowed(inner) => inner.nth_back(n),
         }
     }
 }

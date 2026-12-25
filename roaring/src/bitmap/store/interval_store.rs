@@ -920,6 +920,48 @@ impl<I: SliceIterator<Interval>> RunIter<I> {
 
         &mut dst[..count]
     }
+
+    pub(crate) fn advance_nth(&mut self, n: &mut usize) -> Option<u16> {
+        loop {
+            let full_first_interval_len = self.intervals.as_slice().first()?.run_len();
+            let only_interval = self.intervals.as_slice().len() == 1;
+            let consumed_len = u64::from(self.forward_offset)
+                + if only_interval { u64::from(self.backward_offset) } else { 0 };
+            let remaining = full_first_interval_len - consumed_len;
+            if (*n as u64) >= remaining {
+                *n -= remaining as usize;
+                self.intervals.next();
+                self.forward_offset = 0;
+                if only_interval {
+                    self.backward_offset = 0;
+                }
+            } else {
+                self.forward_offset += *n as u16;
+                return self.next();
+            }
+        }
+    }
+
+    pub(crate) fn advance_nth_back(&mut self, n: &mut usize) -> Option<u16> {
+        loop {
+            let full_last_interval_len = self.intervals.as_slice().last()?.run_len();
+            let only_interval = self.intervals.as_slice().len() == 1;
+            let consumed_len = u64::from(self.backward_offset)
+                + if only_interval { u64::from(self.forward_offset) } else { 0 };
+            let remaining = full_last_interval_len - consumed_len;
+            if (*n as u64) >= remaining {
+                *n -= remaining as usize;
+                self.intervals.next_back();
+                self.backward_offset = 0;
+                if only_interval {
+                    self.forward_offset = 0;
+                }
+            } else {
+                self.backward_offset += *n as u16;
+                return self.next_back();
+            }
+        }
+    }
 }
 
 impl<I: SliceIterator<Interval>> Iterator for RunIter<I> {
@@ -940,37 +982,8 @@ impl<I: SliceIterator<Interval>> Iterator for RunIter<I> {
         self.remaining_size()
     }
 
-    fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        if n > usize::from(u16::MAX) {
-            // Consume the whole iterator
-            self.intervals.nth(self.intervals.as_slice().len());
-            self.forward_offset = 0;
-            self.backward_offset = 0;
-            return None;
-        }
-        let mut to_skip = n as u64;
-        loop {
-            let full_first_interval_len = self.intervals.as_slice().first()?.run_len();
-            let only_interval = self.intervals.as_slice().len() == 1;
-            let consumed_len = u64::from(self.forward_offset)
-                + if only_interval { u64::from(self.backward_offset) } else { 0 };
-            let remaining = full_first_interval_len - consumed_len;
-            if to_skip >= remaining {
-                to_skip -= remaining;
-                self.intervals.next();
-                self.forward_offset = 0;
-                if only_interval {
-                    self.backward_offset = 0;
-                }
-                if to_skip == 0 {
-                    break;
-                }
-            } else {
-                self.forward_offset += to_skip as u16;
-                break;
-            }
-        }
-        self.next()
+    fn nth(&mut self, mut n: usize) -> Option<Self::Item> {
+        self.advance_nth(&mut n)
     }
 }
 
@@ -979,6 +992,10 @@ impl<I: SliceIterator<Interval>> DoubleEndedIterator for RunIter<I> {
         let result = self.intervals.as_slice().last()?.end - self.backward_offset;
         self.move_next_back();
         Some(result)
+    }
+
+    fn nth_back(&mut self, mut n: usize) -> Option<Self::Item> {
+        self.advance_nth_back(&mut n)
     }
 }
 

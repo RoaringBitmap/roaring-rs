@@ -440,11 +440,22 @@ impl DoubleEndedIterator for Iter<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
         self.inner.next_back().map(|i| util::join(self.key, i))
     }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        self.inner.nth_back(n).map(|i| util::join(self.key, i))
+    }
 }
 
 impl ExactSizeIterator for Iter<'_> {}
 
 impl Iter<'_> {
+    pub(crate) fn advance_nth(&mut self, n: &mut usize) -> Option<u32> {
+        self.inner.advance_nth(n).map(|i| util::join(self.key, i))
+    }
+
+    pub(crate) fn advance_nth_back(&mut self, n: &mut usize) -> Option<u32> {
+        self.inner.advance_nth_back(n).map(|i| util::join(self.key, i))
+    }
     pub(crate) fn peek(&self) -> Option<u32> {
         self.inner.peek().map(|i| util::join(self.key, i))
     }
