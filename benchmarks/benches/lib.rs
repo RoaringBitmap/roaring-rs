@@ -209,6 +209,28 @@ fn len(c: &mut Criterion) {
     group.finish();
 }
 
+fn optimize(c: &mut Criterion) {
+    let mut group = c.benchmark_group("optimize");
+
+    for dataset in Datasets {
+        group.throughput(Throughput::Elements(dataset.bitmaps.iter().map(|rb| rb.len()).sum()));
+        group.bench_function(BenchmarkId::new("optimize", &dataset.name), |b| {
+            b.iter_batched(
+                || dataset.bitmaps.clone(),
+                |mut bitmaps| {
+                    for bitmap in &mut bitmaps {
+                        black_box(bitmap.optimize());
+                    }
+                    bitmaps
+                },
+                BatchSize::LargeInput,
+            );
+        });
+    }
+
+    group.finish();
+}
+
 fn rank(c: &mut Criterion) {
     let mut group = c.benchmark_group("rank");
     for dataset in Datasets {
@@ -787,6 +809,7 @@ criterion_group!(
     try_push,
     contains,
     len,
+    optimize,
     rank,
     select,
     and,
