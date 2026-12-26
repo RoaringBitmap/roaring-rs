@@ -872,13 +872,26 @@ impl RoaringBitmap {
     /// Optimizes the container storage for this bitmap.
     /// Returns true if the container storage was modified, false if not.
     ///
+    /// Most modifications do not convert a run container back to an array or
+    /// bitmap container when its runs stop being the most compact encoding, for
+    /// example after removing every other value of a range. In the worst case, the
+    /// runs of one 65536-value chunk take about 128 KiB where a bitmap container
+    /// takes 8 KiB, and lookups in it are slower. Calling `optimize` after
+    /// modifying a bitmap recovers that space.
+    ///
     /// # Examples
     ///
     /// ```
     /// use roaring::RoaringBitmap;
     ///
-    /// let mut rb = RoaringBitmap::from_iter(1000..100000);
+    /// let mut rb = RoaringBitmap::from_iter(0..65536);
     /// rb.optimize();
+    /// for i in (0..65536).step_by(2) {
+    ///     rb.remove(i);
+    /// }
+    /// let before = rb.serialized_size();
+    /// rb.optimize();
+    /// assert!(rb.serialized_size() < before / 10);
     /// ```
     pub fn optimize(&mut self) -> bool {
         let mut changed = false;
