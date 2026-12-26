@@ -98,6 +98,46 @@ fn advance_back_to_missing_bitmap() {
 }
 
 #[test]
+fn advance_back_to_later_bitmap_after_next() {
+    let (second, third) = (1u64 << 32, 2u64 << 32);
+    let bm = RoaringTreemap::from([1, second, third]);
+    let mut i = bm.iter();
+
+    assert_eq!(i.next(), Some(1));
+    i.advance_back_to(second);
+
+    assert_eq!(i.next(), Some(second));
+    assert_eq!(i.next(), None);
+}
+
+#[test]
+fn advance_front_and_back_past_each_other() {
+    let (second, third) = (1u64 << 32, 2u64 << 32);
+    let bm = RoaringTreemap::from([second, third]);
+
+    let mut i = bm.iter();
+    i.advance_back_to(1);
+    i.advance_to(second);
+    assert_eq!(i.next(), None);
+
+    let mut i = bm.iter();
+    i.advance_to(third + 1);
+    i.advance_back_to(second);
+    assert_eq!(i.next_back(), None);
+}
+
+#[test]
+fn advance_finished_iter() {
+    let bm = RoaringTreemap::from([1]);
+    let mut i = bm.iter();
+
+    assert_eq!(i.next(), Some(1));
+    assert_eq!(i.next(), None);
+    i.advance_back_to(1);
+    assert_eq!(i.next(), None);
+}
+
+#[test]
 fn iter_advance_past_end() {
     let bm = RoaringTreemap::from([1, 2, 3, 4, 11, 12, 13, 14]);
     let mut i = bm.iter();
