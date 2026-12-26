@@ -1,5 +1,5 @@
 extern crate roaring;
-use roaring::{RoaringBitmap, RoaringTreemap};
+use roaring::{IntegerTooSmall, RoaringBitmap, RoaringTreemap};
 
 /// macro created to reduce code duplication
 macro_rules! test_from_sorted_iter {
@@ -54,6 +54,33 @@ fn append_error() {
 fn append_tree() {
     test_from_sorted_iter!((0..1_000_000).map(|x| 13 * x).collect::<Vec<u64>>(), RoaringTreemap);
     test_from_sorted_iter!(vec![1, 2, 4, 5, 7, 8, 9], RoaringTreemap);
+}
+
+#[test]
+fn treemap_try_push_checks_every_partition() {
+    // the values fall in different partitions of 2^32 values
+    let mut rb = RoaringTreemap::from_iter([1, 1 << 33]);
+    for value in [0, 1, 2, u64::from(u32::MAX), 1 << 32, (1 << 33) - 1, 1 << 33] {
+        assert_eq!(rb.try_push(value), Err(IntegerTooSmall), "{value}");
+    }
+    assert_eq!(rb.iter().collect::<Vec<_>>(), [1, 1 << 33]);
+
+    for value in [(1 << 33) + 1, 1 << 40, u64::MAX] {
+        assert_eq!(rb.try_push(value), Ok(()), "{value}");
+    }
+    assert_eq!(rb.iter().collect::<Vec<_>>(), [1, 1 << 33, (1 << 33) + 1, 1 << 40, u64::MAX]);
+}
+
+#[test]
+fn treemap_try_push_ignores_empty_partitions() {
+    // `from_bitmaps` keeps the empty partition, which doesn't hold the maximum
+    let mut rb = RoaringTreemap::from_bitmaps([
+        (0, RoaringBitmap::from_iter([1])),
+        (1, RoaringBitmap::new()),
+    ]);
+    assert_eq!(rb.try_push(1), Err(IntegerTooSmall));
+    assert_eq!(rb.try_push(5), Ok(()));
+    assert_eq!(rb.iter().collect::<Vec<_>>(), [1, 5]);
 }
 
 // fills more than 4096 values, so the container is a bitmap store.

@@ -126,7 +126,13 @@ impl RoaringTreemap {
     /// ```
     pub fn try_push(&mut self, value: u64) -> Result<(), IntegerTooSmall> {
         let (hi, lo) = util::split(value);
-        self.map.entry(hi).or_default().try_push(lo)
+        // An empty bitmap after `hi` doesn't hold a greater value.
+        let last = self.map.iter_mut().rfind(|(&key, bitmap)| key <= hi || !bitmap.is_empty());
+        match last {
+            Some((&key, bitmap)) if key == hi => bitmap.try_push(lo),
+            Some((&key, _)) if key > hi => Err(IntegerTooSmall),
+            _otherwise => self.map.entry(hi).or_default().try_push(lo),
+        }
     }
 
     /// Pushes `value` in the treemap only if it is greater than the current maximum value.
