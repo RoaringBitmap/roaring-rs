@@ -606,7 +606,7 @@ impl Clone for RoaringTreemap {
 mod test {
     use crate::{RoaringBitmap, RoaringTreemap};
     use alloc::vec::Vec;
-    use proptest::collection::{btree_map, vec};
+    use proptest::collection::{btree_map, btree_set, vec};
     use proptest::prelude::*;
     use proptest::sample::Index;
 
@@ -637,6 +637,27 @@ mod test {
             if had_empty_partition {
                 prop_assert!(changed);
             }
+        }
+
+        #[test]
+        fn append_keeps_existing_values(
+            bitmaps in btree_map(
+                0u32..=16,
+                prop_oneof![Just(RoaringBitmap::new()), RoaringBitmap::arbitrary()],
+                0usize..=16,
+            ),
+            offsets in btree_set(any::<u32>(), 1..=16),
+        ) {
+            // `from_bitmaps` keeps empty bitmaps, so the highest partition may be empty
+            let mut treemap = RoaringTreemap::from_bitmaps(bitmaps);
+            let start = treemap.max().map_or(0, |max| max + 1);
+            let appended = offsets.iter().map(|&offset| start + u64::from(offset)).collect::<Vec<_>>();
+
+            let mut expected = treemap.iter().collect::<Vec<_>>();
+            expected.extend(&appended);
+
+            prop_assert_eq!(treemap.append(appended.iter().copied()), Ok(appended.len() as u64));
+            prop_assert_eq!(treemap.iter().collect::<Vec<_>>(), expected);
         }
 
         #[test]
