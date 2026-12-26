@@ -637,18 +637,8 @@ impl Iterator for Iter<'_> {
         count
     }
 
-    fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        let mut n = n;
-        let nth_advance = |it: &mut container::Iter| {
-            let len = it.len();
-            if n < len {
-                it.nth(n)
-            } else {
-                n -= len;
-                None
-            }
-        };
-        if let Some(x) = and_then_or_clear(&mut self.front, nth_advance) {
+    fn nth(&mut self, mut n: usize) -> Option<Self::Item> {
+        if let Some(x) = and_then_or_clear(&mut self.front, |it| it.advance_nth(&mut n)) {
             return Some(x);
         }
         for container in self.containers.by_ref() {
@@ -696,26 +686,16 @@ impl DoubleEndedIterator for Iter<'_> {
         init
     }
 
-    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
-        let mut n = n;
-        let nth_advance = |it: &mut container::Iter| {
-            let len = it.len();
-            if n < len {
-                it.nth_back(n)
-            } else {
-                n -= len;
-                None
-            }
-        };
-        if let Some(x) = and_then_or_clear(&mut self.back, nth_advance) {
+    fn nth_back(&mut self, mut n: usize) -> Option<Self::Item> {
+        if let Some(x) = and_then_or_clear(&mut self.back, |it| it.advance_nth_back(&mut n)) {
             return Some(x);
         }
         for container in self.containers.by_ref().rev() {
             let len = container.len() as usize;
             if n < len {
-                let mut front_iter = container.into_iter();
-                let result = front_iter.nth_back(n);
-                self.back = Some(front_iter);
+                let mut back_iter = container.into_iter();
+                let result = back_iter.nth_back(n);
+                self.back = Some(back_iter);
                 return result;
             }
             n -= len;
@@ -776,18 +756,8 @@ impl Iterator for IntoIter {
         count
     }
 
-    fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        let mut n = n;
-        let nth_advance = |it: &mut container::Iter| {
-            let len = it.len();
-            if n < len {
-                it.nth(n)
-            } else {
-                n -= len;
-                None
-            }
-        };
-        if let Some(x) = and_then_or_clear(&mut self.front, nth_advance) {
+    fn nth(&mut self, mut n: usize) -> Option<Self::Item> {
+        if let Some(x) = and_then_or_clear(&mut self.front, |it| it.advance_nth(&mut n)) {
             return Some(x);
         }
         for container in self.containers.by_ref() {
@@ -835,26 +805,16 @@ impl DoubleEndedIterator for IntoIter {
         init
     }
 
-    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
-        let mut n = n;
-        let nth_advance = |it: &mut container::Iter| {
-            let len = it.len();
-            if n < len {
-                it.nth_back(n)
-            } else {
-                n -= len;
-                None
-            }
-        };
-        if let Some(x) = and_then_or_clear(&mut self.back, nth_advance) {
+    fn nth_back(&mut self, mut n: usize) -> Option<Self::Item> {
+        if let Some(x) = and_then_or_clear(&mut self.back, |it| it.advance_nth_back(&mut n)) {
             return Some(x);
         }
         for container in self.containers.by_ref().rev() {
             let len = container.len() as usize;
             if n < len {
-                let mut front_iter = container.into_iter();
-                let result = front_iter.nth_back(n);
-                self.back = Some(front_iter);
+                let mut back_iter = container.into_iter();
+                let result = back_iter.nth_back(n);
+                self.back = Some(back_iter);
                 return result;
             }
             n -= len;

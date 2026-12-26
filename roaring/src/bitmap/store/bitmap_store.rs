@@ -348,15 +348,38 @@ impl BitmapStore {
     }
 
     pub fn select(&self, n: u16) -> Option<u16> {
-        let mut n = n as u64;
-
-        for (key, value) in self.bits.iter().cloned().enumerate() {
-            let len = value.count_ones() as u64;
-            if n < len {
-                let index = select(value, n);
-                return Some((64 * key as u64 + index) as u16);
+        let n = u64::from(n);
+        if n >= self.len {
+            return None;
+        }
+        let words = &self.bits[..=self.h];
+        if n < self.len / 2 {
+            let mut rem = n as usize;
+            let mut key = skip_words_forward(words, &mut rem);
+            while key < words.len() {
+                let value = words[key];
+                let len = value.count_ones() as usize;
+                if rem < len {
+                    let index = select(value, rem as u64);
+                    return Some((64 * key as u64 + index) as u16);
+                }
+                rem -= len;
+                key += 1;
             }
-            n -= len;
+        } else {
+            let mut rem = (self.len - 1 - n) as usize;
+            let skipped = skip_words_backward(words, &mut rem);
+            let mut key = words.len() - skipped;
+            while key > 0 {
+                key -= 1;
+                let value = words[key];
+                let len = value.count_ones() as usize;
+                if rem < len {
+                    let index = select(value, (len - 1 - rem) as u64);
+                    return Some((64 * key as u64 + index) as u16);
+                }
+                rem -= len;
+            }
         }
 
         None
@@ -430,8 +453,9 @@ impl BitmapStore {
         for word in self.bits.iter_mut() {
             let count = word.count_ones() as u64;
             if clear_bits < count {
-                for _ in 0..clear_bits {
-                    *word = *word & (*word - 1);
+                if clear_bits > 0 {
+                    let bit = select(*word, clear_bits);
+                    *word &= u64::MAX << bit;
                 }
                 return;
             }
@@ -479,8 +503,9 @@ impl BitmapStore {
         for (key, word) in self.bits[0..=self.h].iter_mut().enumerate().rev() {
             let count = word.count_ones() as u64;
             if clear_bits < count {
-                for _ in 0..clear_bits {
-                    *word &= !(1 << (63 - word.leading_zeros()));
+                if clear_bits > 0 {
+                    let bit = select(*word, count - clear_bits);
+                    *word &= (1u64 << bit) - 1;
                 }
                 self.h = key;
                 return;
@@ -611,14 +636,123 @@ fn count_bits<S: Simd>(simd: S, bits: &[u64; BITMAP_LENGTH]) -> u64 {
     harley_seal_popcount(simd, bits)
 }
 
-// this can be done in 3 instructions on x86-64 with bmi2 with: tzcnt(pdep(1 << rank, value))
-// if n > value.count_ones() this method returns 64
-fn select(mut value: u64, n: u64) -> u64 {
-    // reset n of the least significant bits
-    for _ in 0..n {
-        value &= value - 1;
+/// Returns the bit index (`0..64`) of the `n`-th (0-indexed) set bit in `value`.
+///
+/// Precondition: `n < u64::from(value.count_ones())`.
+#[inline]
+fn select(value: u64, n: u64) -> u64 {
+    debug_assert!(n < u64::from(value.count_ones()));
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    {
+        // Safety: guarded by `cfg(target_feature = "bmi2")`.
+        unsafe { core::arch::x86_64::_pdep_u64(1u64 << n, value).trailing_zeros() as u64 }
     }
-    value.trailing_zeros() as u64
+
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    {
+        if n == 0 {
+            return value.trailing_zeros() as u64;
+        }
+        // Broadword (SWAR) byte-parallel prefix sum followed by 3-step binary descent.
+        let s0 = value - ((value >> 1) & 0x5555_5555_5555_5555);
+        let s1 = (s0 & 0x3333_3333_3333_3333) + ((s0 >> 2) & 0x3333_3333_3333_3333);
+        let s2 = (s1 + (s1 >> 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+        let ps = s2.wrapping_mul(0x0101_0101_0101_0101);
+
+        let t = n.wrapping_mul(0x0101_0101_0101_0101);
+        let le = (t | 0x8080_8080_8080_8080).wrapping_sub(ps);
+        let gt = (!le) & 0x8080_8080_8080_8080;
+        let mut bit = gt.trailing_zeros() - 7;
+
+        let mut rem = (n as u32) - (((ps << 8) >> bit) & 0xFF) as u32;
+
+        let c4 = ((s1 >> bit) & 0xF) as u32;
+        if rem >= c4 {
+            rem -= c4;
+            bit += 4;
+        }
+        let c2 = ((s0 >> bit) & 0x3) as u32;
+        if rem >= c2 {
+            rem -= c2;
+            bit += 2;
+        }
+        let c1 = ((value >> bit) & 1) as u32;
+        if rem >= c1 {
+            bit += 1;
+        }
+        bit as u64
+    }
+}
+
+/// Skip full 8-word chunks from the front of `words` while `*rem >= 512` (the max bits in 8 words),
+/// decrementing `*rem` by their popcounts and returning the number of words skipped.
+#[inline]
+fn skip_words_forward(words: &[u64], rem: &mut usize) -> usize {
+    if *rem < 512 || words.len() < 8 {
+        return 0;
+    }
+    dispatch!(level(), simd => skip_words_forward_simd(simd, words, rem))
+}
+
+/// Skip full 8-word chunks from the back of `words` while `*rem >= 512`,
+/// decrementing `*rem` by their popcounts and returning the number of words skipped.
+#[inline]
+fn skip_words_backward(words: &[u64], rem: &mut usize) -> usize {
+    if *rem < 512 || words.len() < 8 {
+        return 0;
+    }
+    dispatch!(level(), simd => skip_words_backward_simd(simd, words, rem))
+}
+
+#[inline(always)]
+fn skip_words_forward_simd<S: Simd>(simd: S, words: &[u64], rem: &mut usize) -> usize {
+    let mut skipped = 0;
+    let (chunks, _) = words.as_chunks::<8>();
+    let mut i = 0;
+    while *rem >= 2048 && i + 4 <= chunks.len() {
+        let mut acc = u64x8::load_array_ref(simd, &chunks[i]).to_bytes().count_ones();
+        acc += u64x8::load_array_ref(simd, &chunks[i + 1]).to_bytes().count_ones();
+        acc += u64x8::load_array_ref(simd, &chunks[i + 2]).to_bytes().count_ones();
+        acc += u64x8::load_array_ref(simd, &chunks[i + 3]).to_bytes().count_ones();
+        let sum = acc.pairwise_widening_add().pairwise_widening_add().reduce_sum() as usize;
+        *rem -= sum;
+        i += 4;
+        skipped += 32;
+    }
+    while *rem >= 512 && i < chunks.len() {
+        let acc = u64x8::load_array_ref(simd, &chunks[i]).to_bytes().count_ones();
+        let sum = acc.pairwise_widening_add().pairwise_widening_add().reduce_sum() as usize;
+        *rem -= sum;
+        i += 1;
+        skipped += 8;
+    }
+    skipped
+}
+
+#[inline(always)]
+fn skip_words_backward_simd<S: Simd>(simd: S, words: &[u64], rem: &mut usize) -> usize {
+    let mut skipped = 0;
+    let (_, chunks) = words.as_rchunks::<8>();
+    let mut i = chunks.len();
+    while *rem >= 2048 && i >= 4 {
+        let mut acc = u64x8::load_array_ref(simd, &chunks[i - 1]).to_bytes().count_ones();
+        acc += u64x8::load_array_ref(simd, &chunks[i - 2]).to_bytes().count_ones();
+        acc += u64x8::load_array_ref(simd, &chunks[i - 3]).to_bytes().count_ones();
+        acc += u64x8::load_array_ref(simd, &chunks[i - 4]).to_bytes().count_ones();
+        let sum = acc.pairwise_widening_add().pairwise_widening_add().reduce_sum() as usize;
+        *rem -= sum;
+        i -= 4;
+        skipped += 32;
+    }
+    while *rem >= 512 && i > 0 {
+        i -= 1;
+        let acc = u64x8::load_array_ref(simd, &chunks[i]).to_bytes().count_ones();
+        let sum = acc.pairwise_widening_add().pairwise_widening_add().reduce_sum() as usize;
+        *rem -= sum;
+        skipped += 8;
+    }
+    skipped
 }
 
 impl Default for BitmapStore {
@@ -912,6 +1046,104 @@ impl<B: Borrow<[u64; BITMAP_LENGTH]>> BitmapIter<B> {
 
         &mut dst[..count]
     }
+
+    #[inline]
+    pub(crate) fn advance_nth(&mut self, n: &mut usize) -> Option<u16> {
+        if *n == 0 {
+            return self.next();
+        }
+
+        let count = self.value.count_ones() as usize;
+        if *n < count {
+            let bit = select(self.value, *n as u64) as u16;
+            self.value &= (!0u64 << 1) << bit;
+            return Some(64 * self.key + bit);
+        }
+        *n -= count;
+        self.value = 0;
+
+        if self.key >= self.key_back {
+            return None;
+        }
+
+        let bits = self.bits.borrow();
+        let start = self.key as usize + 1;
+        let end = self.key_back as usize;
+        let mut k = start + skip_words_forward(&bits[start..end], n);
+        while k < end {
+            // Safety: `self.key < k < self.key_back < BITMAP_LENGTH`.
+            let word = unsafe { *bits.get_unchecked(k) };
+            let count = word.count_ones() as usize;
+            if *n < count {
+                let bit = select(word, *n as u64) as u16;
+                self.key = k as u16;
+                self.value = word & ((!0u64 << 1) << bit);
+                return Some(64 * self.key + bit);
+            }
+            *n -= count;
+            k += 1;
+        }
+
+        self.key = self.key_back;
+        let word = mem::replace(&mut self.value_back, 0);
+        let count = word.count_ones() as usize;
+        if *n < count {
+            let bit = select(word, *n as u64) as u16;
+            self.value = word & ((!0u64 << 1) << bit);
+            return Some(64 * self.key + bit);
+        }
+        *n -= count;
+        None
+    }
+
+    #[inline]
+    pub(crate) fn advance_nth_back(&mut self, n: &mut usize) -> Option<u16> {
+        if *n == 0 {
+            return self.next_back();
+        }
+
+        if self.key_back > self.key {
+            let count = self.value_back.count_ones() as usize;
+            if *n < count {
+                let bit = select(self.value_back, (count - 1 - *n) as u64) as u16;
+                self.value_back &= (1u64 << bit) - 1;
+                return Some(64 * self.key_back + bit);
+            }
+            *n -= count;
+            self.value_back = 0;
+
+            let bits = self.bits.borrow();
+            let start = self.key as usize + 1;
+            let end = self.key_back as usize;
+            let skipped = skip_words_backward(&bits[start..end], n);
+            let mut k = end - skipped;
+            while k > start {
+                k -= 1;
+                // Safety: `self.key < k < self.key_back < BITMAP_LENGTH`.
+                let word = unsafe { *bits.get_unchecked(k) };
+                let count = word.count_ones() as usize;
+                if *n < count {
+                    let bit = select(word, (count - 1 - *n) as u64) as u16;
+                    self.key_back = k as u16;
+                    self.value_back = word & ((1u64 << bit) - 1);
+                    return Some(64 * self.key_back + bit);
+                }
+                *n -= count;
+            }
+
+            self.key_back = self.key;
+        }
+
+        let count = self.value.count_ones() as usize;
+        if *n < count {
+            let bit = select(self.value, (count - 1 - *n) as u64) as u16;
+            self.value &= (1u64 << bit) - 1;
+            return Some(64 * self.key + bit);
+        }
+        *n -= count;
+        self.value = 0;
+        None
+    }
 }
 
 fn advance_to_next_nonzero_word<'a>(
@@ -1013,6 +1245,10 @@ impl<B: Borrow<[u64; BITMAP_LENGTH]>> Iterator for BitmapIter<B> {
     {
         self.len()
     }
+
+    fn nth(&mut self, mut n: usize) -> Option<u16> {
+        self.advance_nth(&mut n)
+    }
 }
 
 impl<B: Borrow<[u64; BITMAP_LENGTH]>> DoubleEndedIterator for BitmapIter<B> {
@@ -1028,6 +1264,10 @@ impl<B: Borrow<[u64; BITMAP_LENGTH]>> DoubleEndedIterator for BitmapIter<B> {
         let index = 63 - index_from_left;
         *value_dst &= !(1 << index);
         Some(64 * self.key_back + index)
+    }
+
+    fn nth_back(&mut self, mut n: usize) -> Option<Self::Item> {
+        self.advance_nth_back(&mut n)
     }
 }
 
@@ -1368,5 +1608,182 @@ mod tests {
         let mut only_one = [0; BITMAP_LENGTH];
         *only_one.last_mut().unwrap() = 1;
         validate_popcounts_equal(level, &only_one, "only one");
+    }
+
+    #[test]
+    fn test_select_word_exhaustive() {
+        fn select_ref(mut value: u64, n: u64) -> u64 {
+            for _ in 0..n {
+                value &= value - 1;
+            }
+            value.trailing_zeros() as u64
+        }
+
+        // All 1-bit and 2-bit words
+        for i in 0..64u32 {
+            let w1 = 1u64 << i;
+            assert_eq!(select(w1, 0), u64::from(i));
+            for j in (i + 1)..64u32 {
+                let w2 = w1 | (1u64 << j);
+                assert_eq!(select(w2, 0), u64::from(i));
+                assert_eq!(select(w2, 1), u64::from(j));
+            }
+        }
+
+        // Edge patterns and byte boundaries
+        let mut patterns = vec![
+            u64::MAX,
+            0x5555_5555_5555_5555,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0x0101_0101_0101_0101,
+            0x8080_8080_8080_8080,
+            0x00FF_00FF_00FF_00FF,
+            0xFF00_FF00_FF00_FF00,
+            0x0F0F_0F0F_0F0F_0F0F,
+            0xF0F0_F0F0_F0F0_F0F0,
+        ];
+        for b in 0..8u32 {
+            patterns.push(0xFFu64 << (b * 8));
+            patterns.push(!(0xFFu64 << (b * 8)));
+        }
+        for i in 0..64u32 {
+            patterns.push(u64::MAX ^ (1u64 << i));
+        }
+
+        // Pseudo-random words
+        let mut x = 0x1234_5678_9abc_def1u64;
+        for _ in 0..500 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if x != 0 {
+                patterns.push(x);
+            }
+        }
+
+        for w in patterns {
+            for n in 0..u64::from(w.count_ones()) {
+                assert_eq!(select(w, n), select_ref(w, n), "word={w:#018x}, n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_bitmap_store_select_boundaries() {
+        // Empty store
+        let empty = BitmapStore::new();
+        assert_eq!(empty.select(0), None);
+        assert_eq!(empty.select(u16::MAX), None);
+
+        // Single bit with `h` left higher than the non-zero word
+        let mut single = BitmapStore::new();
+        single.insert(64 * 500 + 37);
+        single.insert(64 * 900 + 1);
+        single.remove(64 * 900 + 1);
+        assert_eq!(single.h, 900);
+        assert_eq!(single.select(0), Some(64 * 500 + 37));
+        assert_eq!(single.select(1), None);
+
+        // Full 65,536-bit store
+        let mut full = BitmapStore::new();
+        full.insert_range(0..=u16::MAX);
+        for n in [
+            0u16, 1, 63, 64, 511, 512, 513, 2047, 2048, 2049, 32767, 32768, 32769, 63487, 63488,
+            65023, 65024, 65471, 65472, 65534, 65535,
+        ] {
+            assert_eq!(full.select(n), Some(n));
+        }
+
+        // Dense pseudo-random store checked at every position
+        let mut store = BitmapStore::new();
+        let mut expected = Vec::new();
+        let mut x = 0xdead_beef_cafe_babeu64;
+        for v in 0..=u16::MAX {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if (x & 1) != 0 {
+                store.insert(v);
+                expected.push(v);
+            }
+        }
+        for (i, &val) in expected.iter().enumerate() {
+            assert_eq!(store.select(i as u16), Some(val));
+        }
+        assert_eq!(store.select(expected.len() as u16), None);
+    }
+
+    #[test]
+    fn test_bitmap_iter_nth_and_nth_back() {
+        let mut store = BitmapStore::new();
+        let mut expected = Vec::new();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for v in 0..=60_000u16 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if (x & 1) != 0 {
+                store.insert(v);
+                expected.push(v);
+            }
+        }
+        // Leave `h` above the highest non-zero word
+        store.insert(65_535);
+        store.remove(65_535);
+
+        // Test various step sizes forward and backward
+        for step in [0usize, 1, 2, 7, 63, 64, 511, 512, 2047, 2048, 4096] {
+            let mut it = store.iter();
+            let mut exp = expected.iter().copied();
+            loop {
+                let a = it.nth(step);
+                let b = exp.nth(step);
+                assert_eq!(a, b, "forward step={step}");
+                assert_eq!(it.len(), exp.len());
+                if a.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(it.next(), None);
+            assert_eq!(it.next_back(), None);
+
+            let mut it = store.iter();
+            let mut exp = expected.iter().copied();
+            loop {
+                let a = it.nth_back(step);
+                let b = exp.nth_back(step);
+                assert_eq!(a, b, "backward step={step}");
+                assert_eq!(it.len(), exp.len());
+                if a.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(it.next(), None);
+            assert_eq!(it.next_back(), None);
+        }
+
+        // Interleaved nth + nth_back meeting in the same word
+        let mut it = store.iter();
+        let mut exp = expected.iter().copied();
+        for step in [5000usize, 5000, 3000, 3000, 1000, 1000, 60, 60, 5, 5, 0, 0] {
+            assert_eq!(it.nth(step), exp.nth(step));
+            assert_eq!(it.len(), exp.len());
+            assert_eq!(it.nth_back(step), exp.nth_back(step));
+            assert_eq!(it.len(), exp.len());
+        }
+        assert!(it.eq(exp));
+
+        // Exhaustion with usize::MAX
+        let mut it = store.iter();
+        assert_eq!(it.nth(usize::MAX), None);
+        assert_eq!(it.len(), 0);
+        assert_eq!(it.next(), None);
+        assert_eq!(it.next_back(), None);
+
+        let mut it = store.iter();
+        assert_eq!(it.nth_back(usize::MAX), None);
+        assert_eq!(it.len(), 0);
+        assert_eq!(it.next(), None);
+        assert_eq!(it.next_back(), None);
     }
 }
