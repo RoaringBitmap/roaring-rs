@@ -780,6 +780,135 @@ fn insert_range_treemap(c: &mut Criterion) {
     }
 }
 
+fn union_with_serialized(c: &mut Criterion) {
+    fn serialize(bm: &RoaringBitmap) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(bm.serialized_size());
+        bm.serialize_into(&mut buf).unwrap();
+        buf
+    }
+
+    let mut dense_serialized = Vec::with_capacity(1800);
+    for i in 0..1800u32 {
+        let mut bm = RoaringBitmap::new();
+        let start = (i * 5) % 9500;
+        bm.insert_range(start..=(start + 400));
+        bm.insert((i * 13) % 10_000);
+        if i % 7 == 0 {
+            bm.optimize();
+        }
+        dense_serialized.push(serialize(&bm));
+    }
+
+    let mut sparse_serialized = Vec::with_capacity(1800);
+    for i in 0..1800u32 {
+        let mut bm = RoaringBitmap::new();
+        let mut x = i.wrapping_mul(2654435761);
+        for _ in 0..30 {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            bm.insert(x % 50_000_000);
+        }
+        if i % 5 == 0 {
+            let run_start = (i * 27_777) % 49_990_000;
+            bm.insert_range(run_start..=(run_start + 50));
+            bm.optimize();
+        }
+        sparse_serialized.push(serialize(&bm));
+    }
+
+    fn bench_rollup(c: &mut Criterion, name: &str, serialized: &[Vec<u8>]) {
+        let mut group = c.benchmark_group(name);
+        group.bench_function("union_assign_with_serialized_unchecked", |b| {
+            b.iter(|| {
+                let mut acc = RoaringBitmap::new();
+                for bytes in serialized {
+                    acc.union_assign_with_serialized_unchecked(black_box(bytes.as_slice()))
+                        .unwrap();
+                }
+                black_box(acc)
+            });
+        });
+        group.bench_function("deserialize_unchecked_bitor_assign", |b| {
+            b.iter(|| {
+                let mut acc = RoaringBitmap::new();
+                for bytes in serialized {
+                    acc |= RoaringBitmap::deserialize_unchecked_from(black_box(bytes.as_slice()))
+                        .unwrap();
+                }
+                black_box(acc)
+            });
+        });
+        group.bench_function("deserialize_bitor_assign", |b| {
+            b.iter(|| {
+                let mut acc = RoaringBitmap::new();
+                for bytes in serialized {
+                    acc |= RoaringBitmap::deserialize_from(black_box(bytes.as_slice())).unwrap();
+                }
+                black_box(acc)
+            });
+        });
+        group.finish();
+    }
+
+    bench_rollup(c, "union_with_serialized/rollup_dense_10k_1800", &dense_serialized);
+    bench_rollup(c, "union_with_serialized/rollup_sparse_50m_1800", &sparse_serialized);
+
+    // Single-bitmap union benchmarks
+    let mut lhs_bitmap = RoaringBitmap::new();
+    let mut rhs_bitmap = RoaringBitmap::new();
+    for k in 0..8u32 {
+        let base = k << 16;
+        for i in (0..20_000u32).step_by(2) {
+            lhs_bitmap.insert(base + i);
+            rhs_bitmap.insert(base + i + 1);
+        }
+    }
+    let rhs_bitmap_bytes = serialize(&rhs_bitmap);
+
+    let mut single_group = c.benchmark_group("union_with_serialized/single_8x_bitmap");
+    single_group.bench_function("union_with_serialized_unchecked", |b| {
+        b.iter(|| {
+            black_box(
+                lhs_bitmap
+                    .union_with_serialized_unchecked(black_box(rhs_bitmap_bytes.as_slice()))
+                    .unwrap(),
+            )
+        });
+    });
+    single_group.bench_function("deserialize_unchecked_bitor", |b| {
+        b.iter(|| {
+            let rhs =
+                RoaringBitmap::deserialize_unchecked_from(black_box(rhs_bitmap_bytes.as_slice()))
+                    .unwrap();
+            black_box(&lhs_bitmap | rhs)
+        });
+    });
+    single_group.bench_function("union_assign_with_serialized_unchecked", |b| {
+        b.iter_batched(
+            || lhs_bitmap.clone(),
+            |mut lhs| {
+                lhs.union_assign_with_serialized_unchecked(black_box(rhs_bitmap_bytes.as_slice()))
+                    .unwrap();
+                black_box(lhs)
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    single_group.bench_function("deserialize_unchecked_bitor_assign", |b| {
+        b.iter_batched(
+            || lhs_bitmap.clone(),
+            |mut lhs| {
+                lhs |= RoaringBitmap::deserialize_unchecked_from(black_box(
+                    rhs_bitmap_bytes.as_slice(),
+                ))
+                .unwrap();
+                black_box(lhs)
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    single_group.finish();
+}
+
 criterion_group!(
     benches,
     creation,
@@ -805,6 +934,7 @@ criterion_group!(
     serialization,
     deserialization,
     successive_and,
-    successive_or
+    successive_or,
+    union_with_serialized
 );
 criterion_main!(benches);
