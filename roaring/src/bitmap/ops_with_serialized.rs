@@ -235,9 +235,9 @@ impl RoaringBitmap {
                 run_container_bitmap.as_ref().is_some_and(|bm| bm[i / 8] & (1 << (i % 8)) != 0);
 
             let store = if is_run_container {
-                let runs = reader.read_u16::<LittleEndian>().unwrap();
+                let runs = reader.read_u16::<LittleEndian>()?;
                 let mut intervals = vec![[0, 0]; runs as usize];
-                reader.read_exact(cast_slice_mut(&mut intervals)).unwrap();
+                reader.read_exact(cast_slice_mut(&mut intervals))?;
                 intervals.iter_mut().for_each(|[s, len]| {
                     *s = u16::from_le(*s);
                     *len = u16::from_le(*len);
@@ -253,13 +253,13 @@ impl RoaringBitmap {
                 store
             } else if cardinality <= ARRAY_LIMIT {
                 let mut values = vec![0; cardinality as usize];
-                reader.read_exact(cast_slice_mut(&mut values)).unwrap();
+                reader.read_exact(cast_slice_mut(&mut values))?;
                 values.iter_mut().for_each(|n| *n = u16::from_le(*n));
                 let array = a(values).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 Store::Array(array)
             } else {
                 let mut values = Box::new([0; BITMAP_LENGTH]);
-                reader.read_exact(cast_slice_mut(&mut values[..])).unwrap();
+                reader.read_exact(cast_slice_mut(&mut values[..]))?;
                 values.iter_mut().for_each(|n| *n = u64::from_le(*n));
                 let bitmap = b(cardinality, values)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -296,5 +296,68 @@ mod test {
 
             prop_assert_eq!(a.intersection_with_serialized_unchecked(Cursor::new(serialized_bytes_b)).unwrap(), a & b);
         }
+    }
+
+    #[test]
+    fn intersection_with_serialized_truncated_array_returns_err() {
+        let rb1 = RoaringBitmap::from([1u32]);
+        let rb2 = RoaringBitmap::from([1u32]);
+
+        let mut bytes = Vec::new();
+        rb2.serialize_into(&mut bytes).unwrap();
+        bytes.pop();
+
+        let err = rb1
+            .intersection_with_serialized_unchecked(Cursor::new(bytes))
+            .expect_err("truncated array container payload must return an error");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn intersection_with_serialized_truncated_bitmap_returns_err() {
+        let rb1: RoaringBitmap = (0..5000u32).collect();
+        let rb2: RoaringBitmap = (0..5000u32).collect();
+
+        let mut bytes = Vec::new();
+        rb2.serialize_into(&mut bytes).unwrap();
+        bytes.pop();
+
+        let err = rb1
+            .intersection_with_serialized_unchecked(Cursor::new(bytes))
+            .expect_err("truncated bitmap container payload must return an error");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn intersection_with_serialized_truncated_run_returns_err() {
+        let mut rb2 = RoaringBitmap::new();
+        rb2.insert_range(0..100);
+        rb2.insert_range(65536..65636);
+        rb2.insert_range(131072..131172);
+        rb2.insert_range(196608..196708);
+        let rb1 = rb2.clone();
+
+        let mut bytes = Vec::new();
+        rb2.serialize_into(&mut bytes).unwrap();
+        assert_eq!(
+            rb1.intersection_with_serialized_unchecked(Cursor::new(bytes.clone())).unwrap(),
+            rb1.clone() & rb2
+        );
+
+        // Truncate inside the last run container's intervals.
+        let mut truncated = bytes.clone();
+        truncated.pop();
+        let err = rb1
+            .intersection_with_serialized_unchecked(Cursor::new(truncated))
+            .expect_err("truncated run container payload must return an error");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // Truncate before the run count of the first container.
+        let header_size = 8 + 4 * 4 + 1;
+        let truncated = bytes[..header_size].to_vec();
+        let err = rb1
+            .intersection_with_serialized_unchecked(Cursor::new(truncated))
+            .expect_err("missing run count must return an error");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }
