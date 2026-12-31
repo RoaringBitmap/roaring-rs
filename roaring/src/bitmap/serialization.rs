@@ -462,6 +462,23 @@ mod test {
         }
     }
 
+    // Not named like the tests above, because CI runs those with miri and this one is too big for it
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn test_full_range_from_lsb0_bytes() {
+        const FULL_RANGE_IN_BYTES: usize = 1 << 29;
+        let mut bytes = vec![0u8; FULL_RANGE_IN_BYTES];
+        bytes[0] = 0b0000_0001;
+        bytes[FULL_RANGE_IN_BYTES - 1] = 0b1000_0000;
+
+        let rb = RoaringBitmap::from_lsb0_bytes(0, &bytes);
+        assert_eq!(rb.iter().collect::<Vec<_>>(), [0, u32::MAX]);
+
+        // One bit less than the full range, not aligned to a byte
+        let rb = RoaringBitmap::from_lsb0_bytes(1, &bytes[..FULL_RANGE_IN_BYTES - 1]);
+        assert_eq!(rb.iter().collect::<Vec<_>>(), [1]);
+    }
+
     #[test]
     #[should_panic(expected = "<= 2^32")]
     fn test_from_lsb0_bytes_overflow() {
