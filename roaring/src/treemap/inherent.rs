@@ -385,7 +385,7 @@ impl RoaringTreemap {
     /// assert!(rb.is_full());
     /// ```
     pub fn is_full(&self) -> bool {
-        self.map.len() == (u32::MAX as u64 + 1) as usize
+        self.map.len() as u64 == u32::MAX as u64 + 1
             && self.map.values().all(RoaringBitmap::is_full)
     }
 
@@ -609,6 +609,14 @@ mod test {
     use proptest::collection::{btree_map, vec};
     use proptest::prelude::*;
     use proptest::sample::Index;
+
+    // On 32-bit targets, 2^32 does not fit in `usize`.
+    #[test]
+    fn partially_filled_is_not_full() {
+        assert!(!RoaringTreemap::new().is_full());
+        assert!(!RoaringTreemap::from_iter([0, 1 << 32]).is_full());
+        assert!(!RoaringTreemap::from_bitmaps([(0, RoaringBitmap::full())]).is_full());
+    }
 
     proptest! {
         #[test]
