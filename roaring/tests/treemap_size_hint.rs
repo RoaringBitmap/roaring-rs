@@ -1,5 +1,35 @@
 extern crate roaring;
-use roaring::RoaringTreemap;
+use roaring::{RoaringBitmap, RoaringTreemap};
+
+#[test]
+fn full_partition() {
+    fn check(mut iter: impl DoubleEndedIterator<Item = u64>) {
+        let full = usize::try_from(1u64 << 32).ok();
+        let max = u32::MAX as usize;
+        assert_eq!(iter.size_hint(), (full.unwrap_or(usize::MAX), full));
+        assert_eq!(iter.next_back(), Some(u32::MAX as u64));
+        assert_eq!(iter.size_hint(), (max, Some(max)));
+        assert_eq!(iter.next(), Some(0));
+        assert_eq!(iter.size_hint(), (max - 1, Some(max - 1)));
+    }
+
+    let map = RoaringTreemap::from_bitmaps([(0, RoaringBitmap::full())]);
+    check(map.iter());
+    check(map.into_iter());
+}
+
+#[test]
+fn full_partition_with_another_value() {
+    let mut map = RoaringTreemap::from_bitmaps([(0, RoaringBitmap::full())]);
+    map.insert(1u64 << 32);
+    let mut iter = map.iter();
+    assert_eq!(iter.next(), Some(0));
+    // The front bitmap and the outer iterator each fit separately on 32-bit.
+    let remaining = usize::try_from(1u64 << 32).ok();
+    assert_eq!(iter.size_hint(), (remaining.unwrap_or(usize::MAX), remaining));
+    assert_eq!(iter.next_back(), Some(1u64 << 32));
+    assert_eq!(iter.size_hint(), (u32::MAX as usize, Some(u32::MAX as usize)));
+}
 
 #[test]
 fn array() {
