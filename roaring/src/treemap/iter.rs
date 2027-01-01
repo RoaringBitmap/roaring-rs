@@ -245,6 +245,14 @@ impl IntoIter {
     }
 }
 
+fn size_hint_from_parts(outer: u64, ends: &[Option<usize>]) -> (usize, Option<usize>) {
+    // Bitmap iterators report an exact upper bound unless their length overflows usize.
+    let len = usize::try_from(outer)
+        .ok()
+        .and_then(|len| ends.iter().try_fold(len, |sum, &end| sum.checked_add(end?)));
+    (len.unwrap_or(usize::MAX), len)
+}
+
 impl Iterator for Iter<'_> {
     type Item = u64;
 
@@ -272,14 +280,9 @@ impl Iterator for Iter<'_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let front_size_hint = self.front.as_ref().map_or(0, |f| f.size_hint().0);
-        let back_size_hint = self.back.as_ref().map_or(0, |b| b.size_hint().0);
-
-        let size_hint = front_size_hint
-            .saturating_add(back_size_hint)
-            .saturating_add(self.outer.remaining() as usize);
-
-        (size_hint, Some(size_hint))
+        let front = self.front.as_ref().map_or(Some(0), |f| f.size_hint().1);
+        let back = self.back.as_ref().map_or(Some(0), |b| b.size_hint().1);
+        size_hint_from_parts(self.outer.remaining(), &[front, back])
     }
 }
 
@@ -324,11 +327,7 @@ impl Iterator for IntoIter {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        if self.size_hint < usize::MAX as u64 {
-            (self.size_hint as usize, Some(self.size_hint as usize))
-        } else {
-            (usize::MAX, None)
-        }
+        size_hint_from_parts(self.size_hint, &[])
     }
 
     #[inline]
